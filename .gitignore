@@ -1,0 +1,25 @@
+# Dependencies and generated runtime files
+node_modules/
+logs/
+.runtime.pid
+.research/
+
+# Local accounts, encrypted sessions, encryption keys, and downloaded captures
+data/
+captcha-*.png
+probe*
+*.har
+*.tmp
+*.bak
+
+# Never commit credentials or private keys
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+secrets*.json
+token*.json
+cookies*.json

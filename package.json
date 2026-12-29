@@ -1,0 +1,17 @@
+{
+  "name": "bj-mobile-package-query",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "中国移动北京已定业务便捷查询工作台",
+  "scripts": {
+    "start": "node server.mjs",
+    "dev": "node --watch server.mjs",
+    "test": "node tests/run-tests.mjs",
+    "test:node": "node --test",
+    "test:browser": "node tests/browser-regression.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "1.66.1"
+  }
+}

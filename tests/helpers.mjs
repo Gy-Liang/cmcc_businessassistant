@@ -1,0 +1,282 @@
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { AccountService } from "../src/account-service.mjs";
+import { PublicError } from "../src/errors.mjs";
+import { AccountStore, SecretBox } from "../src/store.mjs";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const SAMPLE_CAPTCHA = await fs.readFile(path.join(HERE, "fixtures", "sample-captcha.png"));
+const SAMPLE_CAPTCHA_BASE64 = SAMPLE_CAPTCHA.toString("base64");
+
+export const silentLogger = { log() {} };
+
+/**
+ * 仅用于自动化测试的浏览器替身。它实现了 BrowserDriver 的登录接口，
+ * 但不会访问真实网站，也不会发送任何短信。
+ */
+export class FakeDriver {
+  constructor() {
+    this.nextId = 0;
+    this.openSessions = [];
+    this.closedContexts = [];
+    this.smsRequests = [];
+    this.verifyRequests = [];
+    this.disconnectHandler = null;
+    this.closed = false;
+    this.restoreCalls = 0;
+    this.restoredSnapshots = [];
+    this.serviceFetchCalls = [];
+    this.serviceMode = "ok";
+  }
+
+  describe() {
+    return {
+      available: true,
+      name: "Test Chrome",
+      headless: true,
+      connected: !this.closed,
+    };
+  }
+
+  setDisconnectHandler(handler) {
+    this.disconnectHandler = handler;
+  }
+
+  createSession() {
+    const id = ++this.nextId;
+    const context = {
+      closed: false,
+      async close() {
+        this.closed = true;
+      },
+    };
+    const session = {
+      id,
+      context,
+      page: { fake: true },
+      captchaVersion: 0,
+      dialogMessages: [],
+      phone: null,
+    };
+    this.openSessions.push(session);
+    return session;
+  }
+
+  async openLoginPage() {
+    return this.createSession();
+  }
+
+  async restoreSession({ storageState } = {}) {
+    if (!storageState) {
+      throw new PublicError("没有可恢复的登录会话，请重新登录。", {
+        code: "LOGIN_REQUIRED",
+        status: 401,
+      });
+    }
+    this.restoreCalls += 1;
+    this.restoredSnapshots.push(storageState);
+    return this.createSession();
+  }
+
+  async captureCaptcha() {
+    return {
+      imageBase64: SAMPLE_CAPTCHA_BASE64,
+      mimeType: "image/png",
+    };
+  }
+
+  async refreshCaptcha(session) {
+    session.captchaVersion += 1;
+    return {
+      imageBase64: Buffer.from(`captcha-refresh-${session.id}-${session.captchaVersion}`).toString("base64"),
+      mimeType: "image/png",
+    };
+  }
+
+  async requestSms(session, { phone, captcha }) {
+    this.smsRequests.push({ sessionId: session.id, phone, captcha });
+    if (captcha === "0000") {
+      return {
+        ok: false,
+        reason: "captcha",
+        message: "图形验证码不正确，已为你刷新，请重新填写。",
+      };
+    }
+    if (captcha === "9999") {
+      return {
+        ok: false,
+        reason: "remote",
+        message: "短信发送过于频繁，请稍后再试。",
+      };
+    }
+    session.phone = phone;
+    return { ok: true };
+  }
+
+  async verifyPassword(session, password) {
+    this.verifyRequests.push({ sessionId: session.id, password });
+    if (password === "000000") {
+      return {
+        ok: false,
+        message: "短信随机密码不正确，请核对短信后重试。",
+      };
+    }
+    if (password === "999999") {
+      throw new PublicError("向中国移动提交登录时连接中断，请重新开始登录后再试。", {
+        code: "LOGIN_REQUEST_FAILED",
+        status: 502,
+      });
+    }
+    const token = `fake-token-${session.id}-${session.phone || "unknown"}-secret`;
+    return {
+      ok: true,
+      tokenFingerprint: crypto.createHash("sha256").update(token).digest("hex").slice(0, 8),
+      snapshot: {
+        cookies: [
+          {
+            name: `sid_${session.id}`,
+            value: token,
+            domain: ".10086.cn",
+            path: "/",
+            expires: -1,
+            httpOnly: true,
+            secure: true,
+            sameSite: "None",
+          },
+        ],
+        origins: [
+          {
+            origin: "https://service.bj.10086.cn",
+            localStorage: [
+              { name: "access_token", value: token },
+              { name: "refresh_token", value: `refresh-${token}` },
+              { name: "userPhone", value: session.phone || "" },
+            ],
+          },
+        ],
+      },
+    };
+  }
+
+  async fetchOrderedServices(session) {
+    this.serviceFetchCalls.push({ sessionId: session.id });
+    if (this.serviceMode === "expired") {
+      throw new PublicError("登录已过期，请重新登录后再查询已订业务。", {
+        code: "LOGIN_REQUIRED",
+        status: 401,
+      });
+    }
+    if (this.serviceMode === "error") {
+      throw new PublicError("读取已订业务页面失败，请稍后重新查询。", {
+        code: "ORDERED_SERVICES_FAILED",
+        status: 502,
+      });
+    }
+    return {
+      title: "业务查询",
+      sourceUrl: "https://service.bj.10086.cn/nwt/portal/packageQuery",
+      phoneMasked: "138****0001",
+      fetchedAt: "2026-01-01T00:00:00.000Z",
+      totalCount: 4,
+      categories: [
+        {
+          key: "basic",
+          name: "基础功能",
+          count: 2,
+          items: [
+            {
+              index: 1,
+              name: "基础语音",
+              effectiveDate: "2025-01-01",
+              effectiveText: null,
+              expiryDate: null,
+              expiryText: null,
+              fee: null,
+              canUnsubscribe: false,
+            },
+            {
+              index: 2,
+              name: "来电显示",
+              effectiveDate: "2025-02-01",
+              effectiveText: null,
+              expiryDate: null,
+              expiryText: null,
+              fee: null,
+              canUnsubscribe: false,
+            },
+          ],
+        },
+        {
+          key: "plan",
+          name: "套餐",
+          count: 1,
+          items: [
+            {
+              index: 1,
+              name: "示例套餐",
+              effectiveDate: "2025-03-01",
+              effectiveText: null,
+              expiryDate: "2027-02-28",
+              expiryText: "2027年02月28日",
+              fee: null,
+              canUnsubscribe: false,
+            },
+          ],
+        },
+        {
+          key: "addon",
+          name: "增值业务",
+          count: 1,
+          items: [
+            {
+              index: 1,
+              name: "示例增值业务",
+              effectiveDate: "2025-04-01",
+              effectiveText: null,
+              expiryDate: null,
+              expiryText: null,
+              fee: "￥5元/月",
+              canUnsubscribe: true,
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  triggerDisconnect() {
+    this.closed = true;
+    this.disconnectHandler?.();
+  }
+
+  async close() {
+    this.closed = true;
+  }
+}
+
+export async function createTempDataDir() {
+  return fs.mkdtemp(path.join(os.tmpdir(), "bj-mobile-query-"));
+}
+
+export async function createService({ dataDir, driver = new FakeDriver() } = {}) {
+  const dir = dataDir || (await createTempDataDir());
+  const box = await SecretBox.open(dir);
+  const store = new AccountStore({ dataDir: dir, box });
+  const service = new AccountService({ driver, store, logger: silentLogger });
+  await service.init();
+  return { dataDir: dir, box, store, driver, service };
+}
+
+export async function cleanupHarness(harness, { removeData = true } = {}) {
+  await harness.service.shutdown().catch(() => {});
+  if (removeData) await fs.rm(harness.dataDir, { recursive: true, force: true });
+}
+
+export async function loginAccount(service, id, { phone = "13800000001", captcha = "1234", password = "123456" } = {}) {
+  await service.startLogin(id);
+  await service.sendSms(id, { phone, captcha });
+  return service.verifyPassword(id, password);
+}
