@@ -5,6 +5,7 @@ import {
   findUnsubscribeCandidate,
   normalizeUnsubscribeTarget,
   normalizeServiceDate,
+  parseOrderedServiceApiData,
   parseOrderedServicePayload,
 } from "../src/ordered-services.mjs";
 
@@ -12,7 +13,7 @@ test("已订业务日期、名称、资费与失效时间按页面规则规整",
   assert.equal(normalizeServiceDate("2026年01月01日"), "2026-01-01");
   assert.equal(normalizeServiceDate("生效时间：2026.09.07"), "2026-09-07");
   assert.equal(normalizeServiceDate("2025-12-1"), "2025-12-01");
-  assert.equal(normalizeServiceDate("2099年12月31日"), null);
+  assert.equal(normalizeServiceDate("2099年12月31日"), "2099-12-31");
   assert.equal(normalizeServiceDate("长期有效"), null);
   assert.equal(cleanServiceName(" 12. 云宽带主套餐-269元档 "), "云宽带主套餐-269元档");
   assert.equal(cleanServiceName("7.[策划]爱家宽带个人承诺"), "爱家宽带个人承诺");
@@ -80,7 +81,7 @@ test("已订业务日期、名称、资费与失效时间按页面规则规整",
   assert.equal(result.categories[0].items[0].effectiveDate, "2026-01-01");
   assert.equal(result.categories[0].items[0].expiryDate, null);
   assert.equal(result.categories[0].items[1].effectiveDate, "2025-12-01");
-  assert.equal(result.categories[0].items[1].expiryDate, null);
+  assert.equal(result.categories[0].items[1].expiryDate, "2099-12-31");
   assert.equal(result.categories[1].items[0].effectiveDate, "2026-07-16");
   assert.equal(result.categories[1].items[0].expiryDate, "2026-12-31");
   assert.equal(result.categories[2].items[0].fee, "￥188元/年");
@@ -226,4 +227,95 @@ test("退订目标按名称、资费和生效日期联合匹配，只允许有�
     effectiveDate: null,
   });
   assert.equal(nonAddon.status, "not-found");
+});
+
+test("原始接口数据补全完整资费说明、提供商、计费方式与缺失的增值业务失效时间", () => {
+  const raw = {
+    ywztShowList: [
+      {
+        busiName: "云宽带主套餐-269元档",
+        busiState: "活动",
+        openTime: "2025年12月01日",
+        effectBeginTime: "2026年01月01日",
+        effectEndTime: "2099年12月31日",
+      },
+    ],
+    tcShowList: [
+      {
+        offerName: "福利畅看礼",
+        effectiveDate: "2026年07月16日",
+        expireDate: "2026年12月31日",
+        offerRemark: "第一行合约说明\n第二行合约说明",
+      },
+    ],
+    mwywList: [
+      {
+        xh: "21",
+        ywName: "语音服务",
+        tgs: "中国移动",
+        ywCode: "111002000106",
+        fy: "0元/月功能费（通信费以您拨打国家/地",
+        dgDate: "2025.12.01",
+        jfType: "包地",
+        ywms: "0元/月功能费（通信费以您拨打国家/地区的长途资费为准）",
+      },
+      {
+        xh: "23",
+        ywName: "主叫视频彩铃",
+        tgs: "中国移动",
+        ywCode: "111602028845",
+        fy: "0元/月",
+        dgDate: "2025.12.01",
+        jfType: "包月",
+        ywms: "0元/月",
+      },
+    ],
+  };
+  const domSections = [
+    { label: "基础功能", items: [] },
+    { label: "套餐", items: [] },
+    {
+      label: "增值业务",
+      items: [
+        { name: "21.语音服务", canUnsubscribe: true },
+        { name: "23.主叫视频彩铃", canUnsubscribe: false },
+      ],
+    },
+  ];
+
+  const result = parseOrderedServiceApiData(raw, domSections);
+  assert.equal(result.totalCount, 4);
+
+  const basic = result.categories[0].items[0];
+  assert.equal(basic.expiryDate, "2099-12-31");
+  assert.equal(basic.orderDate, "2025-12-01");
+  assert.equal(basic.state, "活动");
+  assert.equal(basic.expiryUnavailable, false);
+
+  const plan = result.categories[1].items[0];
+  assert.equal(plan.remark, "第一行合约说明\n第二行合约说明");
+  assert.equal(plan.expiryDate, "2026-12-31");
+
+  const addon = result.categories[2].items[0];
+  assert.equal(addon.name, "语音服务");
+  assert.equal(
+    addon.fee,
+    "￥0元/月功能费（通信费以您拨打国家/地区的长途资费为准）",
+  );
+  assert.equal(addon.supplier, "中国移动");
+  assert.equal(addon.billingType, "包地");
+  assert.equal(addon.effectiveDate, "2025-12-01");
+  assert.equal(addon.expiryDate, null);
+  assert.equal(addon.expiryText, null);
+  assert.equal(addon.expiryUnavailable, true);
+  assert.equal(addon.canUnsubscribe, true);
+
+  const secondAddon = result.categories[2].items[1];
+  assert.equal(secondAddon.expiryUnavailable, true);
+  assert.equal(secondAddon.canUnsubscribe, false);
+
+  assert.throws(
+    () => parseOrderedServiceApiData(raw, [{ items: [] }]),
+    /栏目|列表|数量/,
+  );
 });

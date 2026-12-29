@@ -5,6 +5,7 @@ import { PublicError } from "./errors.mjs";
 import {
   cleanServiceName,
   findUnsubscribeCandidate,
+  parseOrderedServiceApiData,
   parseOrderedServicePayload,
 } from "./ordered-services.mjs";
 
@@ -444,6 +445,43 @@ export class BrowserDriver {
     };
   }
 
+  async readOrderedServicesApiKey(page) {
+    try {
+      return await page.evaluate(() => {
+        const api = document.querySelector("#app")?.__vue_app__;
+        const pinia = api?.config?.globalProperties?.$pinia;
+        const stores = pinia?._s ? [...pinia._s.values()] : [];
+        const candidate =
+          stores.find(
+            (store) => typeof store?._0x2e747d === "string" && store._0x2e747d.length === 16,
+          ) ||
+          stores.find(
+            (store) => typeof store?._0x493aec === "string" && store._0x493aec.length === 16,
+          );
+        return candidate ? candidate._0x2e747d || candidate._0x493aec : null;
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  decryptOrderedServicesResponse(encryptedBody, keyText) {
+    const key = Buffer.from(String(keyText || ""), "utf8");
+    if (!encryptedBody || key.length !== 16) {
+      throw new Error("缺少可用的业务接口密文或解密密钥。");
+    }
+    const decipher = crypto.createDecipheriv("aes-128-ecb", key, null);
+    const plaintext = Buffer.concat([
+      decipher.update(Buffer.from(String(encryptedBody).trim(), "base64")),
+      decipher.final(),
+    ]).toString("utf8");
+    const envelope = JSON.parse(plaintext);
+    if (!envelope?.success || !envelope.data) {
+      throw new Error("官方业务接口返回的业务状态不是成功。");
+    }
+    return envelope.data;
+  }
+
   async requestSms(session, { phone, captcha }) {
     this.assertPage(session);
     const { page } = session;
@@ -751,6 +789,7 @@ export class BrowserDriver {
             502,
           );
         }
+        const encryptedResponseText = await apiResponse.text().catch(() => null);
 
       try {
         await page.waitForFunction(
@@ -805,6 +844,22 @@ export class BrowserDriver {
           sections,
         };
       });
+
+      if (encryptedResponseText) {
+        try {
+          const apiKey = await this.readOrderedServicesApiKey(page);
+          const apiData = this.decryptOrderedServicesResponse(encryptedResponseText, apiKey);
+          const completeServices = parseOrderedServiceApiData(apiData, payload.sections);
+          completeServices.title = payload.title || completeServices.title;
+          completeServices.sourceUrl = payload.sourceUrl;
+          completeServices.phoneMasked = payload.phoneMasked;
+          return completeServices;
+        } catch (error) {
+          this.logger.log("warn", "已订业务接口原文解析失败，回退页面内容", {
+            message: String(error.message || "").split("\n")[0].slice(0, 180),
+          });
+        }
+      }
 
       try {
         return parseOrderedServicePayload(payload);

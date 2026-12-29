@@ -2159,7 +2159,9 @@ input:focus-visible {
 .service-meta span {
   display: inline-flex;
   align-items: baseline;
+  flex-wrap: wrap;
   gap: 4px;
+  max-width: 100%;
 }
 
 .service-meta b {
@@ -2172,6 +2174,37 @@ input:focus-visible {
 .service-fee {
   color: var(--red-deep);
   font-weight: 600;
+}
+
+.service-meta .service-missing {
+  color: var(--muted-light);
+}
+
+.service-remark {
+  margin-top: 8px;
+  color: var(--ink-soft);
+  font-size: 10.5px;
+  line-height: 1.75;
+}
+
+.service-remark summary {
+  width: fit-content;
+  color: var(--red-deep);
+  cursor: pointer;
+  font-weight: 600;
+  list-style-position: inside;
+}
+
+.service-remark summary:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.service-remark p {
+  margin-top: 6px;
+  color: var(--muted);
+  white-space: pre-line;
+  word-break: break-word;
 }
 
 .services-empty {

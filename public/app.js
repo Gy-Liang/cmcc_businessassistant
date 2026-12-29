@@ -444,32 +444,41 @@ function buildServiceItem(item) {
   const meta = document.createElement("div");
   meta.className = "service-meta";
 
-  const effective = serviceDateText(item.effectiveDate, item.effectiveText);
-  if (effective && effective !== "—") {
+  const appendMeta = (labelText, value, extraClass = "") => {
+    if (!value) return;
     const span = document.createElement("span");
+    if (extraClass) span.className = extraClass;
     const label = document.createElement("b");
-    label.textContent = "生效";
-    span.append(label, document.createTextNode(effective));
+    label.textContent = labelText;
+    span.append(label, document.createTextNode(value));
     meta.append(span);
-  }
+  };
+
+  const effective = serviceDateText(item.effectiveDate, item.effectiveText);
+  if (effective && effective !== "—") appendMeta("生效", effective);
   const expiry = serviceDateText(item.expiryDate, item.expiryText);
   if (expiry && expiry !== "—") {
-    const span = document.createElement("span");
-    const label = document.createElement("b");
-    label.textContent = "失效";
-    span.append(label, document.createTextNode(expiry));
-    meta.append(span);
+    appendMeta("失效", expiry);
+  } else if (item.expiryUnavailable) {
+    appendMeta("失效", "官方未提供", "service-missing");
   }
-  if (item.fee) {
-    const span = document.createElement("span");
-    span.className = "service-fee";
-    const label = document.createElement("b");
-    label.textContent = "资费";
-    span.append(label, document.createTextNode(item.fee));
-    meta.append(span);
-  }
+  appendMeta("订购", item.orderDate || item.orderText || "");
+  appendMeta("状态", item.state);
+  appendMeta("资费", item.fee, "service-fee");
+  appendMeta("提供商", item.supplier);
+  appendMeta("计费方式", item.billingType);
 
   body.append(name, meta);
+  if (item.remark) {
+    const details = document.createElement("details");
+    details.className = "service-remark";
+    const summary = document.createElement("summary");
+    summary.textContent = "业务说明";
+    const text = document.createElement("p");
+    text.textContent = item.remark;
+    details.append(summary, text);
+    body.append(details);
+  }
   if (item.canUnsubscribe) {
     const action = document.createElement("button");
     action.type = "button";
