@@ -24,6 +24,7 @@ const state = {
   booted: false,
   services: new Map(),
   servicesCategory: "all",
+  servicesQuery: "",
   pendingUnsubscribe: null,
   servicesAction: null,
   unsubscribeBlocked: false,
@@ -88,9 +89,10 @@ const dom = {
   restartFromPasswordBtn: $("restartFromPasswordBtn"),
   isolationFingerprint: $("isolationFingerprint"),
   successPanel: $("successPanel"),
-  donePhone: $("donePhone"),
   doneTime: $("doneTime"),
   doneFingerprint: $("doneFingerprint"),
+  renewSessionBtn: $("renewSessionBtn"),
+  renewSessionLabel: $("renewSessionLabel"),
   reloginBtn: $("reloginBtn"),
   logoutBtn: $("logoutBtn"),
   removeAccountBtnDone: $("removeAccountBtnDone"),
@@ -100,6 +102,8 @@ const dom = {
   refreshServicesLabel: $("refreshServicesLabel"),
   servicesTabs: $("servicesTabs"),
   servicesLoading: $("servicesLoading"),
+  servicesLoadingTitle: $("servicesLoadingTitle"),
+  servicesLoadingText: $("servicesLoadingText"),
   servicesError: $("servicesError"),
   servicesErrorText: $("servicesErrorText"),
   retryServicesBtn: $("retryServicesBtn"),
@@ -107,6 +111,11 @@ const dom = {
   servicesEmpty: $("servicesEmpty"),
   servicesNotice: $("servicesNotice"),
   servicesNoticeText: $("servicesNoticeText"),
+  servicesSearchWrap: $("servicesSearchWrap"),
+  servicesSearchInput: $("servicesSearchInput"),
+  clearServicesSearchBtn: $("clearServicesSearchBtn"),
+  servicesEmptyTitle: $("servicesEmptyTitle"),
+  servicesEmptyText: $("servicesEmptyText"),
   unsubscribeDialog: $("unsubscribeDialog"),
   unsubscribeTargetName: $("unsubscribeTargetName"),
   unsubscribeTargetFee: $("unsubscribeTargetFee"),
@@ -117,7 +126,7 @@ const dom = {
   unsubscribeConfirmBtn: $("unsubscribeConfirmBtn"),
   addDialog: $("addDialog"),
   addForm: $("addForm"),
-  addLabel: $("addLabel"),
+  addPhone: $("addPhone"),
   addError: $("addError"),
   addCancelBtn: $("addCancelBtn"),
   addCloseBtn: $("addCloseBtn"),
@@ -207,7 +216,13 @@ function formatTime(iso) {
 }
 
 function maskForDisplay(account) {
-  return account.phoneMasked || "尚未绑定手机号";
+  return account.phoneMasked || account.label || "尚未绑定手机号";
+}
+
+function accountMonogram(account) {
+  const display = maskForDisplay(account);
+  const digits = display.replace(/\D/g, "");
+  return digits ? digits.slice(-2) : Array.from(display.trim())[0] || "号";
 }
 
 function showToast(message, tone = "info") {
@@ -252,27 +267,28 @@ function renderAccountList() {
   dom.accountList.replaceChildren();
   dom.accountCount.textContent = String(state.accounts.length);
   for (const account of state.accounts) {
+    const displayPhone = maskForDisplay(account);
     const button = document.createElement("button");
     button.type = "button";
     button.className = `account-item status-${account.status}${account.id === state.selectedId ? " is-active" : ""}`;
     button.dataset.accountId = account.id;
     button.disabled = Boolean(state.busy);
-    button.title = `${account.label} · ${STATUS_LABEL[account.status] || "状态未知"}`;
+    button.title = `${displayPhone} · ${STATUS_LABEL[account.status] || "状态未知"}`;
     if (account.id === state.selectedId) button.setAttribute("aria-current", "true");
 
     const monogram = document.createElement("span");
     monogram.className = "account-monogram";
     monogram.setAttribute("aria-hidden", "true");
-    monogram.textContent = Array.from(account.label.trim())[0]?.toUpperCase() || "号";
+    monogram.textContent = accountMonogram(account);
 
     const copy = document.createElement("span");
     copy.className = "account-item-copy";
     const name = document.createElement("span");
     name.className = "account-item-name";
-    name.textContent = account.label;
+    name.textContent = displayPhone;
     const phone = document.createElement("span");
     phone.className = "account-item-phone";
-    phone.textContent = account.phoneMasked || STATUS_LABEL[account.status] || "未登录";
+    phone.textContent = STATUS_LABEL[account.status] || "状态未知";
     copy.append(name, phone);
 
     const stateDot = document.createElement("span");
@@ -293,11 +309,11 @@ function renderAccountHeader() {
   }
   const index = state.accounts.findIndex((item) => item.id === account.id);
   dom.accountIndex.textContent = String(index + 1).padStart(2, "0");
-  dom.accountTitle.textContent = account.label;
+  dom.accountTitle.textContent = maskForDisplay(account);
   dom.accountSubtitle.textContent =
     account.status === "logged_in"
-      ? `${maskForDisplay(account)} · 会话已加密保存`
-      : `${maskForDisplay(account)} · 每个账号独立保存会话`;
+      ? `会话已加密保存 · 登录于 ${formatTime(account.loggedInAt)}`
+      : `${STATUS_LABEL[account.status] || "处理中"} · 每个账号独立保存会话`;
   dom.statusBadge.className = `status-pill status-${account.status}`;
   dom.statusBadgeText.textContent = STATUS_LABEL[account.status] || "处理中";
   dom.accountBar.hidden = false;
@@ -393,7 +409,6 @@ function renderWizardStage(account) {
 }
 
 function renderSuccessStage(account) {
-  dom.donePhone.textContent = maskForDisplay(account);
   dom.doneTime.textContent = formatTime(account.loggedInAt);
   dom.doneFingerprint.textContent = account.tokenFingerprint ? `•••• ${account.tokenFingerprint}` : "—";
   dom.isolationFingerprint.textContent = account.tokenFingerprint
@@ -545,7 +560,6 @@ async function confirmUnsubscribe() {
   setBusy("unsubscribe", accountId);
   renderServices();
 
-  let reloadNeeded = false;
   try {
     const result = await api(`/api/accounts/${accountId}/ordered-services/unsubscribe`, {
       method: "POST",
@@ -565,20 +579,20 @@ async function confirmUnsubscribe() {
           data: result.services,
           error: null,
         });
+        state.servicesAction = {
+          tone: "success",
+          text: `官方已确认退订：${item.name}。列表已刷新。`,
+        };
+        showToast(`已退订：${item.name}`, "success");
       } else {
-        state.services.delete(accountId);
-        reloadNeeded = true;
+        state.services.set(accountId, { status: "empty", data: null, error: null });
+        clearServicesSearch();
+        state.servicesAction = {
+          tone: "success",
+          text: `官方已确认退订：${item.name}。最新列表尚未刷新，请点击“查询已订业务”。`,
+        };
+        showToast("官方已确认退订，请点击“查询已订业务”刷新列表。", "success");
       }
-      state.servicesAction = {
-        tone: "success",
-        text: `官方已处理退订：${item.name}。${
-          result.services ? "列表已刷新。" : "正在刷新列表…"
-        }`,
-      };
-      showToast(
-        result.services ? `已退订：${item.name}` : "官方已处理退订，正在刷新列表…",
-        "success",
-      );
     }
   } catch (error) {
     if (state.selectedId === accountId) {
@@ -586,6 +600,7 @@ async function confirmUnsubscribe() {
         state.services.delete(accountId);
         state.servicesAction = null;
         state.unsubscribeBlocked = false;
+        clearServicesSearch();
         await syncAccountsFromServer();
         showToast(error.message || "登录已过期，请重新登录。", "error");
       } else {
@@ -596,13 +611,66 @@ async function confirmUnsubscribe() {
     }
   } finally {
     setBusy(null);
-    if (state.selectedId === accountId) {
-      render();
-      if (reloadNeeded && selectedAccount()?.status === "logged_in") {
-        await loadServices({ force: true, preserveNotice: true });
-      }
-    }
+    if (state.selectedId === accountId) render();
   }
+}
+
+function clearServicesSearch({ focus = false } = {}) {
+  state.servicesQuery = "";
+  dom.servicesSearchInput.value = "";
+  dom.clearServicesSearchBtn.hidden = true;
+  if (focus) dom.servicesSearchInput.focus();
+}
+
+function serviceMatchesSearch(item, tokens) {
+  const haystack = [
+    item.name,
+    item.fee,
+    item.supplier,
+    item.billingType,
+    item.state,
+    item.effectiveDate,
+    item.effectiveText,
+    item.expiryDate,
+    item.expiryText,
+    item.orderDate,
+    item.orderText,
+    item.remark,
+    item.expiryUnavailable ? "官方未提供" : "",
+  ]
+    .filter((value) => value !== null && value !== undefined && value !== "")
+    .join(" ")
+    .toLowerCase();
+  return tokens.every((token) => haystack.includes(token));
+}
+
+function buildServiceGroup(category, items) {
+  const group = document.createElement("section");
+  group.className = "services-group";
+  const head = document.createElement("div");
+  head.className = "services-group-head";
+  const title = document.createElement("h3");
+  title.textContent = category.name;
+  const count = document.createElement("span");
+  count.className = "services-group-count";
+  count.textContent = `${items.length} 项`;
+  const line = document.createElement("span");
+  line.className = "services-group-line";
+  line.setAttribute("aria-hidden", "true");
+  head.append(title, count, line);
+
+  const grid = document.createElement("div");
+  grid.className = "services-grid";
+  if (items.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "services-summary";
+    empty.textContent = "这个栏目暂无已订业务。";
+    grid.append(empty);
+  } else {
+    grid.append(...items.map((item) => buildServiceItem(item)));
+  }
+  group.append(head, grid);
+  return group;
 }
 
 function renderServices() {
@@ -622,27 +690,53 @@ function renderServices() {
   }
 
   const entry = state.services.get(account.id);
-  const loading = !entry || entry.status === "loading";
+  const loading = entry?.status === "loading";
   const error = entry?.status === "error";
-  const ready = entry?.status === "ready";
+  const ready = entry?.status === "ready" && Boolean(entry.data);
 
-  dom.servicesLoading.hidden = !loading;
-  dom.servicesError.hidden = !error;
-  if (error) dom.servicesErrorText.textContent = entry.error || "请稍后重试。";
-  dom.servicesContent.hidden = !ready;
-  dom.servicesEmpty.hidden = true;
+  // 每次重建前先收起所有状态区域，下面按当前快照状态只打开需要的一个。
+  dom.servicesLoading.hidden = true;
+  dom.servicesError.hidden = true;
   dom.servicesTabs.hidden = true;
+  dom.servicesContent.hidden = true;
+  dom.servicesEmpty.hidden = true;
+  dom.servicesSearchWrap.hidden = true;
+  dom.servicesTabs.replaceChildren();
+  dom.servicesContent.replaceChildren();
+
+  // 没有可展示的完整快照时，搜索词没有作用对象，不应被悄悄保留到下次查询。
+  if (!ready && state.servicesQuery) clearServicesSearch();
+  if (dom.servicesSearchInput.value !== state.servicesQuery) {
+    dom.servicesSearchInput.value = state.servicesQuery;
+  }
+  dom.clearServicesSearchBtn.hidden = !state.servicesQuery;
 
   if (loading) {
-    dom.servicesSummary.textContent = "正在读取官方页面的三个栏目…";
-    dom.servicesContent.replaceChildren();
-    dom.servicesTabs.replaceChildren();
+    const checkingOfficial = state.busy?.action === "services";
+    dom.servicesLoading.hidden = false;
+    dom.servicesLoadingTitle.textContent = checkingOfficial
+      ? "正在查询官方已订业务"
+      : "正在读取业务快照";
+    dom.servicesLoadingText.textContent = checkingOfficial
+      ? "正在通过该账号的独立会话读取官方“业务查询”页面，通常需要几秒钟。"
+      : "正在读取这个账号在本机加密保存的快照，不会访问官方页面。";
+    dom.servicesSummary.textContent = checkingOfficial
+      ? "正在查询官方已订业务，请稍候…"
+      : "正在读取业务快照…";
     return;
   }
   if (error) {
-    dom.servicesSummary.textContent = "暂时没有读到官方页面的已订业务。";
-    dom.servicesContent.replaceChildren();
-    dom.servicesTabs.replaceChildren();
+    dom.servicesError.hidden = false;
+    dom.servicesErrorText.textContent = entry.error || "请稍后重试。";
+    dom.servicesSummary.textContent = "暂时没有读到已订业务。";
+    return;
+  }
+  if (!ready) {
+    dom.servicesEmpty.hidden = false;
+    dom.servicesEmptyTitle.textContent = "还没有查询业务快照";
+    dom.servicesEmptyText.textContent =
+      "点击“查询已订业务”从官方页面读取一次。之后刷新页面或切换账号都会直接显示快照。";
+    dom.servicesSummary.textContent = "还没有查询业务快照";
     return;
   }
 
@@ -650,18 +744,45 @@ function renderServices() {
   const categorySummary = data.categories
     .map((category) => `${category.name} ${category.count}`)
     .join(" · ");
-  dom.servicesSummary.textContent = `共 ${data.totalCount} 项 · ${categorySummary} · 更新于 ${formatTime(data.fetchedAt)}`;
+  const fetchedAt = formatTime(data.fetchedAt);
+  if (data.totalCount === 0) {
+    if (state.servicesQuery) clearServicesSearch();
+    dom.servicesSummary.textContent = `共 0 项 · ${categorySummary} · 快照更新于 ${fetchedAt}`;
+    dom.servicesEmpty.hidden = false;
+    dom.servicesEmptyTitle.textContent = "没有查到已订业务";
+    dom.servicesEmptyText.textContent =
+      "官方页面返回的三个栏目目前都是空的。可稍后点击“重新查询”再次获取。";
+    return;
+  }
 
+  dom.servicesSearchWrap.hidden = false;
+  const rawQuery = state.servicesQuery.trim();
+  const tokens = rawQuery.toLowerCase().split(/\s+/).filter(Boolean);
+  if (tokens.length > 0) {
+    const matchedGroups = [];
+    let matchCount = 0;
+    for (const category of data.categories) {
+      const items = category.items.filter((item) => serviceMatchesSearch(item, tokens));
+      if (items.length === 0) continue;
+      matchCount += items.length;
+      matchedGroups.push(buildServiceGroup(category, items));
+    }
+    dom.servicesSummary.textContent = `共 ${data.totalCount} 项 · 搜索“${rawQuery}”匹配 ${matchCount} 项 · 快照更新于 ${fetchedAt}`;
+    if (matchCount === 0) {
+      dom.servicesEmpty.hidden = false;
+      dom.servicesEmptyTitle.textContent = "没有找到匹配业务";
+      dom.servicesEmptyText.textContent = `没有找到与“${rawQuery}”匹配的业务，请尝试其他关键词。`;
+      return;
+    }
+    dom.servicesContent.replaceChildren(...matchedGroups);
+    dom.servicesContent.hidden = false;
+    return;
+  }
+
+  dom.servicesSummary.textContent = `共 ${data.totalCount} 项 · ${categorySummary} · 快照更新于 ${fetchedAt}`;
   const categoryKeys = new Set(data.categories.map((category) => category.key));
   if (state.servicesCategory !== "all" && !categoryKeys.has(state.servicesCategory)) {
     state.servicesCategory = "all";
-  }
-
-  if (data.totalCount === 0) {
-    dom.servicesTabs.replaceChildren();
-    dom.servicesContent.replaceChildren();
-    dom.servicesEmpty.hidden = false;
-    return;
   }
 
   const tabs = [buildServiceTab("all", "全部", data.totalCount, state.servicesCategory === "all")];
@@ -681,83 +802,120 @@ function renderServices() {
   const groups = [];
   for (const category of data.categories) {
     if (state.servicesCategory !== "all" && state.servicesCategory !== category.key) continue;
-    const group = document.createElement("section");
-    group.className = "services-group";
-    const head = document.createElement("div");
-    head.className = "services-group-head";
-    const title = document.createElement("h3");
-    title.textContent = category.name;
-    const count = document.createElement("span");
-    count.className = "services-group-count";
-    count.textContent = `${category.count} 项`;
-    const line = document.createElement("span");
-    line.className = "services-group-line";
-    line.setAttribute("aria-hidden", "true");
-    head.append(title, count, line);
-
-    const grid = document.createElement("div");
-    grid.className = "services-grid";
-    if (category.items.length === 0) {
-      const empty = document.createElement("p");
-      empty.className = "services-summary";
-      empty.textContent = "这个栏目暂无已订业务。";
-      grid.append(empty);
-    } else {
-      grid.append(...category.items.map((item) => buildServiceItem(item)));
-    }
-    group.append(head, grid);
-    groups.push(group);
+    groups.push(buildServiceGroup(category, category.items));
   }
   dom.servicesContent.replaceChildren(...groups);
   dom.servicesContent.hidden = false;
 }
 
-async function loadServices({ force = false, preserveNotice = false } = {}) {
+async function loadServices() {
   if (state.busy) return;
   const account = selectedAccount();
   if (!account || account.status !== "logged_in") return;
   const accountId = account.id;
   const existing = state.services.get(accountId);
-  if (!force && existing?.status === "ready") return;
   if (existing?.status === "loading") return;
+  const hadReady = existing?.status === "ready" && Boolean(existing.data);
 
-  if (!preserveNotice) {
-    state.servicesAction = null;
-    state.unsubscribeBlocked = false;
+  // 已有快照时保留旧列表，查询期间继续展示；没有快照才进入加载状态。
+  if (!hadReady) {
+    state.services.set(accountId, { status: "loading", data: null, error: null });
   }
-  state.services.set(accountId, { status: "loading", data: null, error: null });
+  state.servicesAction = { tone: "pending", text: "正在查询已订业务，请稍候…" };
   setBusy("services", accountId);
   renderServices();
   try {
     const result = await api(`/api/accounts/${accountId}/ordered-services`);
     if (state.selectedId !== accountId) return;
     replaceAccount(result.account);
-    state.services.set(accountId, {
-      status: "ready",
-      data: result.services,
-      error: null,
-    });
-    state.unsubscribeBlocked = false;
+    if (result.services) {
+      state.services.set(accountId, {
+        status: "ready",
+        data: result.services,
+        error: null,
+      });
+      state.servicesAction = null;
+      state.unsubscribeBlocked = false;
+    } else {
+      state.services.set(accountId, { status: "empty", data: null, error: null });
+      state.servicesAction = {
+        tone: "info",
+        text: "本次查询没有返回业务列表，请稍后重新查询。",
+      };
+    }
   } catch (error) {
     if (state.selectedId !== accountId) return;
     if (error.code === "LOGIN_REQUIRED") {
       state.services.delete(accountId);
       state.servicesAction = null;
       state.unsubscribeBlocked = false;
+      clearServicesSearch();
       await syncAccountsFromServer();
       showToast(error.message || "登录已过期，请重新登录。", "error");
     } else {
-      const message =
-        preserveNotice && state.servicesAction?.tone === "success"
-          ? `退订已成功，但刷新列表失败：${error.message} 请稍后点击“重新查询”。`
-          : error.message;
-      state.servicesAction = { tone: "error", text: message };
-      state.services.set(accountId, {
-        status: "error",
-        data: existing?.data || null,
-        error: error.message,
-      });
-      showToast(message, "error");
+      state.servicesAction = { tone: "error", text: error.message };
+      // 已有可展示的快照时不把它改成错误态，继续显示上次列表并明确提示刷新失败。
+      if (!hadReady) {
+        state.services.set(accountId, {
+          status: "error",
+          data: null,
+          error: error.message,
+        });
+      }
+      showToast(error.message, "error");
+    }
+  } finally {
+    setBusy(null);
+    if (state.selectedId === accountId) render();
+  }
+}
+
+async function renewSession() {
+  if (state.busy) return;
+  const account = selectedAccount();
+  if (!account || account.status !== "logged_in") return;
+  const accountId = account.id;
+  state.servicesAction = {
+    tone: "pending",
+    text: "正在续签会话并刷新已订业务，请稍候…",
+  };
+  setBusy("renew", accountId);
+  renderServices();
+  try {
+    const result = await api(`/api/accounts/${accountId}/refresh`, {
+      method: "POST",
+      body: {},
+    });
+    if (state.selectedId !== accountId) return;
+    replaceAccount(result.account);
+    state.services.set(
+      accountId,
+      result.services
+        ? { status: "ready", data: result.services, error: null }
+        : { status: "empty", data: null, error: null },
+    );
+    state.unsubscribeBlocked = false;
+    const expiresAt =
+      result.renewal?.tokenExpiresAt || result.account?.tokenExpiresAt || null;
+    state.servicesAction = {
+      tone: "success",
+      text: `会话已续签，已订业务已刷新${
+        expiresAt ? `。登录凭证有效至 ${formatTime(expiresAt)}` : ""
+      }。`,
+    };
+    showToast("会话已续签，已订业务已刷新。", "success");
+  } catch (error) {
+    if (state.selectedId !== accountId) return;
+    if (error.code === "LOGIN_REQUIRED") {
+      state.services.delete(accountId);
+      state.servicesAction = null;
+      state.unsubscribeBlocked = false;
+      clearServicesSearch();
+      await syncAccountsFromServer();
+      showToast(error.message || "登录已过期，请重新登录。", "error");
+    } else {
+      state.servicesAction = { tone: "error", text: `刷新失败：${error.message}` };
+      showToast(error.message, "error");
     }
   } finally {
     setBusy(null);
@@ -767,12 +925,58 @@ async function loadServices({ force = false, preserveNotice = false } = {}) {
 
 async function ensureServicesLoaded() {
   const account = selectedAccount();
-  if (
-    account?.status === "logged_in" &&
-    !state.services.has(account.id) &&
-    !state.busy
-  ) {
-    await loadServices();
+  if (!account || account.status !== "logged_in" || state.services.has(account.id)) {
+    return;
+  }
+  const accountId = account.id;
+  const loadingEntry = { status: "loading", data: null, error: null };
+  state.services.set(accountId, loadingEntry);
+  if (state.selectedId === accountId) {
+    renderServices();
+    updateControls();
+  }
+  try {
+    // 只读取本地加密快照；此函数绝不触发对官方的实时查询。
+    const result = await api(`/api/accounts/${accountId}/ordered-services/snapshot`);
+    // 期间若账号被移除、退出或重新登录，废弃本次结果，避免覆盖更新的状态。
+    if (state.services.get(accountId) !== loadingEntry) return;
+    const current = state.accounts.find((item) => item.id === accountId);
+    if (!current || current.status !== "logged_in") {
+      state.services.delete(accountId);
+      return;
+    }
+    replaceAccount(result.account);
+    state.services.set(
+      accountId,
+      result.services
+        ? { status: "ready", data: result.services, error: null }
+        : { status: "empty", data: null, error: null },
+    );
+    if (state.selectedId === accountId) render();
+  } catch (error) {
+    if (state.services.get(accountId) !== loadingEntry) return;
+    if (error.code === "LOGIN_REQUIRED") {
+      state.services.delete(accountId);
+      if (state.selectedId === accountId) {
+        state.servicesAction = null;
+        state.unsubscribeBlocked = false;
+        clearServicesSearch();
+      }
+      await syncAccountsFromServer();
+      if (state.selectedId === accountId) {
+        showToast(error.message || "登录已过期，请重新登录。", "error");
+      }
+    } else {
+      state.services.set(accountId, {
+        status: "error",
+        data: null,
+        error: error.message,
+      });
+      if (state.selectedId === accountId) {
+        renderServices();
+        updateControls();
+      }
+    }
   }
 }
 
@@ -780,6 +984,7 @@ function renderStage() {
   const account = selectedAccount();
   dom.loginPanel.hidden = !account;
   if (!account) {
+    dom.loginPanel.classList.remove("is-session-ready");
     dom.readyPanel.hidden = true;
     dom.startingPanel.hidden = true;
     dom.wizard.hidden = true;
@@ -802,6 +1007,7 @@ function renderStage() {
   dom.startingPanel.hidden = !starting;
   dom.wizard.hidden = !wizard;
   dom.successPanel.hidden = !success;
+  dom.loginPanel.classList.toggle("is-session-ready", success);
 
   if (starting) {
     if (!dom.wizard.hidden) dom.wizard.hidden = true;
@@ -859,13 +1065,21 @@ function updateControls() {
 
   dom.startLoginBtn.disabled = busy;
   dom.removeAccountBtn.disabled = busy;
+  dom.renewSessionBtn.disabled = busy || status !== "logged_in";
+  dom.renewSessionBtn.setAttribute("aria-busy", action === "renew" ? "true" : "false");
+  dom.renewSessionLabel.textContent = action === "renew" ? "刷新中…" : "刷新";
   dom.reloginBtn.disabled = busy;
   dom.logoutBtn.disabled = busy;
   dom.removeAccountBtnDone.disabled = busy;
   dom.restartFromErrorBtn.disabled = busy;
-  dom.refreshServicesBtn.disabled = busy || status !== "logged_in";
+  const servicesEntry = account ? state.services.get(account.id) : null;
+  const hasReadyServices =
+    servicesEntry?.status === "ready" && Boolean(servicesEntry.data);
+  dom.refreshServicesBtn.disabled =
+    busy || status !== "logged_in" || servicesEntry?.status === "loading";
   dom.refreshServicesBtn.setAttribute("aria-busy", action === "services" ? "true" : "false");
-  dom.refreshServicesLabel.textContent = action === "services" ? "正在查询…" : "重新查询";
+  dom.refreshServicesLabel.textContent =
+    action === "services" ? "正在查询…" : hasReadyServices ? "重新查询" : "查询已订业务";
   dom.retryServicesBtn.disabled = busy;
 
   if (dom.captchaOverlay) {
@@ -894,6 +1108,9 @@ async function syncAccountsFromServer() {
   try {
     const result = await api("/api/accounts");
     state.accounts = result.accounts;
+    for (const account of state.accounts) {
+      if (account.status !== "logged_in") state.services.delete(account.id);
+    }
     state.health = state.health
       ? { ...state.health, accountCount: state.accounts.length }
       : state.health;
@@ -903,6 +1120,7 @@ async function syncAccountsFromServer() {
       state.captchaAccountId = null;
       state.form = { phone: "", captcha: "" };
       state.servicesCategory = "all";
+      state.servicesQuery = "";
       state.servicesAction = null;
       state.unsubscribeBlocked = false;
       if (dom.unsubscribeDialog.open) closeUnsubscribeDialog();
@@ -964,6 +1182,7 @@ async function selectAccount(id) {
   state.form = { phone: "", captcha: "" };
   state.uiError = null;
   state.servicesCategory = "all";
+  state.servicesQuery = "";
   state.servicesAction = null;
   state.unsubscribeBlocked = false;
   dom.passwordInput.value = "";
@@ -982,15 +1201,15 @@ function setAddSubmitting(value) {
   dom.addSubmitBtn.disabled = value;
   dom.addCancelBtn.disabled = value;
   dom.addCloseBtn.disabled = value;
-  dom.addLabel.disabled = value;
-  dom.addSubmitLabel.textContent = value ? "正在创建独立账号…" : "添加并开始登录";
+  dom.addPhone.disabled = value;
+  dom.addSubmitLabel.textContent = value ? "正在创建账号…" : "添加并登录";
 }
 
 function openAddDialog() {
   if (state.busy) return;
   readAddDialogError("");
   dom.addDialog.showModal();
-  window.setTimeout(() => dom.addLabel.focus(), 30);
+  window.setTimeout(() => dom.addPhone.focus(), 30);
 }
 
 function closeAddDialog() {
@@ -998,20 +1217,22 @@ function closeAddDialog() {
   dom.addDialog.close();
 }
 
-async function startLoginFlow({ confirmMessage = "" } = {}) {
+async function startLoginFlow({ confirmMessage = "", initialPhone = "" } = {}) {
   if (state.busy) return;
   const account = selectedAccount();
   if (!account) return;
   if (confirmMessage && !window.confirm(confirmMessage)) return;
   const accountId = account.id;
+  const prefilledPhone = String(initialPhone).replace(/\D/g, "").slice(0, 11);
   state.services.delete(accountId);
   state.servicesCategory = "all";
+  state.servicesQuery = "";
   state.servicesAction = null;
   state.unsubscribeBlocked = false;
   state.uiError = null;
   state.captcha = null;
   state.captchaAccountId = null;
-  state.form = { phone: "", captcha: "" };
+  state.form = { phone: prefilledPhone, captcha: "" };
   dom.passwordInput.value = "";
   setBusy("start", accountId);
   render();
@@ -1026,7 +1247,7 @@ async function startLoginFlow({ confirmMessage = "" } = {}) {
     replaceAccount(result.account);
     state.captcha = result.captcha?.imageBase64 || null;
     state.captchaAccountId = state.captcha ? accountId : null;
-    state.form = { phone: "", captcha: "" };
+    state.form = { phone: prefilledPhone, captcha: "" };
   } catch (error) {
     if (state.selectedId === accountId) {
       state.uiError = error.message;
@@ -1049,7 +1270,7 @@ async function removeSelectedAccount() {
   const account = selectedAccount();
   if (!account) return;
   const confirmed = window.confirm(
-    `确定移除“${account.label}”吗？\n\n该账号已保存的会话与 token 会一并删除，无法恢复。`,
+    `确定移除“${maskForDisplay(account)}”吗？\n\n该账号已保存的会话与 token 会一并删除，无法恢复。`,
   );
   if (!confirmed) return;
   const accountId = account.id;
@@ -1065,13 +1286,14 @@ async function removeSelectedAccount() {
     state.uiError = null;
     state.services.delete(accountId);
     state.servicesCategory = "all";
+    state.servicesQuery = "";
     state.servicesAction = null;
     state.unsubscribeBlocked = false;
     if (state.selectedId === accountId) {
       state.selectedId = state.accounts[0]?.id || null;
       rememberSelection(state.selectedId);
     }
-    showToast(`已移除账号“${account.label}”。`, "success");
+    showToast(`已移除账号“${maskForDisplay(account)}”。`, "success");
   } catch (error) {
     state.uiError = error.message;
     await syncAccountsFromServer();
@@ -1091,7 +1313,7 @@ async function logoutSelected() {
   const account = selectedAccount();
   if (!account || account.status !== "logged_in") return;
   const confirmed = window.confirm(
-    `退出“${account.label}”的登录吗？\n\n该账号已保存的会话与 token 会被删除，账号本身仍保留在抽屉中。`,
+    `退出“${maskForDisplay(account)}”的登录吗？\n\n该账号已保存的会话与 token 会被删除，账号本身仍保留在抽屉中。`,
   );
   if (!confirmed) return;
   const accountId = account.id;
@@ -1105,6 +1327,7 @@ async function logoutSelected() {
     state.captcha = null;
     state.captchaAccountId = null;
     state.services.delete(accountId);
+    state.servicesQuery = "";
     state.servicesAction = null;
     state.unsubscribeBlocked = false;
     replaceAccount(result.account);
@@ -1237,9 +1460,11 @@ async function handleVerify() {
   }
   if (state.selectedId === accountId && selectedAccount()?.status === "logged_in") {
     state.servicesCategory = "all";
+    state.servicesQuery = "";
     state.servicesAction = null;
     state.unsubscribeBlocked = false;
-    await ensureServicesLoaded();
+    // 刚登录成功时还没有快照，立即查询一次并保存；之后刷新或切换账号只读取这份快照。
+    await loadServices();
   }
 }
 
@@ -1258,6 +1483,7 @@ async function loadInitial() {
     state.accounts = accountsResult.accounts;
     state.services.clear();
     state.servicesCategory = "all";
+    state.servicesQuery = "";
     state.servicesAction = null;
     state.unsubscribeBlocked = false;
     if (dom.unsubscribeDialog.open) closeUnsubscribeDialog();
@@ -1298,7 +1524,7 @@ function bindEvents() {
   });
   dom.addDialog.addEventListener("close", () => {
     if (!addSubmitting) {
-      dom.addLabel.value = "";
+      dom.addPhone.value = "";
       readAddDialogError("");
     }
   });
@@ -1307,12 +1533,19 @@ function bindEvents() {
     event.preventDefault();
     if (addSubmitting) return;
     readAddDialogError("");
+    const phone = dom.addPhone.value.replace(/\D/g, "").slice(0, 11);
+    dom.addPhone.value = phone;
+    if (!/^1[3-9]\d{9}$/.test(phone)) {
+      readAddDialogError("请输入正确的 11 位手机号码。");
+      dom.addPhone.focus();
+      return;
+    }
     setAddSubmitting(true);
     let created = null;
     try {
       const result = await api("/api/accounts", {
         method: "POST",
-        body: { label: dom.addLabel.value },
+        body: { phone },
       });
       created = result.account;
       replaceAccount(created);
@@ -1320,7 +1553,7 @@ function bindEvents() {
       rememberSelection(created.id);
       state.captcha = null;
       state.captchaAccountId = null;
-      state.form = { phone: "", captcha: "" };
+      state.form = { phone, captcha: "" };
       state.uiError = null;
       dom.passwordInput.value = "";
       dom.addDialog.close();
@@ -1329,10 +1562,10 @@ function bindEvents() {
       readAddDialogError(error.message);
     } finally {
       setAddSubmitting(false);
-      if (created) dom.addLabel.value = "";
+      if (created) dom.addPhone.value = "";
     }
     if (created) {
-      await startLoginFlow();
+      await startLoginFlow({ initialPhone: phone });
     }
   });
 
@@ -1358,8 +1591,18 @@ function bindEvents() {
   dom.captchaRefresh.addEventListener("click", () => void loadCaptcha({ refresh: true }));
   dom.sendSmsBtn.addEventListener("click", () => void handleSendSms());
   dom.verifyBtn.addEventListener("click", () => void handleVerify());
-  dom.refreshServicesBtn.addEventListener("click", () => void loadServices({ force: true }));
-  dom.retryServicesBtn.addEventListener("click", () => void loadServices({ force: true }));
+  dom.refreshServicesBtn.addEventListener("click", () => void loadServices());
+  dom.retryServicesBtn.addEventListener("click", () => void loadServices());
+  dom.renewSessionBtn.addEventListener("click", () => void renewSession());
+  dom.servicesSearchInput.addEventListener("input", () => {
+    state.servicesQuery = dom.servicesSearchInput.value;
+    renderServices();
+  });
+  dom.clearServicesSearchBtn.addEventListener("click", () => {
+    clearServicesSearch();
+    renderServices();
+    dom.servicesSearchInput.focus();
+  });
   dom.unsubscribeConfirmBtn.addEventListener("click", () => void confirmUnsubscribe());
   dom.unsubscribeCancelBtn.addEventListener("click", closeUnsubscribeDialog);
   dom.unsubscribeCloseBtn.addEventListener("click", closeUnsubscribeDialog);
@@ -1371,6 +1614,10 @@ function bindEvents() {
     dom.unsubscribeDialogError.hidden = true;
   });
 
+  dom.addPhone.addEventListener("input", () => {
+    const value = dom.addPhone.value.replace(/\D/g, "").slice(0, 11);
+    if (dom.addPhone.value !== value) dom.addPhone.value = value;
+  });
   dom.phoneInput.addEventListener("input", () => {
     const value = dom.phoneInput.value.replace(/\D/g, "").slice(0, 11);
     if (dom.phoneInput.value !== value) dom.phoneInput.value = value;

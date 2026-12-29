@@ -9,13 +9,15 @@ import { cleanupHarness, createService, silentLogger } from "./helpers.mjs";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PUBLIC_DIR = path.join(ROOT, "public");
 
-async function createHttpHarness() {
+async function createHttpHarness({ controlToken = null, onShutdown = null } = {}) {
   const harness = await createService();
   const server = createWebServer({
     service: harness.service,
     driver: harness.driver,
     publicDir: PUBLIC_DIR,
     logger: silentLogger,
+    controlToken,
+    onShutdown,
   });
   await new Promise((resolve, reject) => {
     server.once("error", reject);
@@ -68,11 +70,13 @@ test("HTTP 登录闭环可用，响应从不泄露 token 或完整手机号", as
 
     const create = await jsonRequest(app.base, "/api/accounts", {
       method: "POST",
-      body: { label: "HTTP 测试" },
+      body: { phone: "13800000001" },
     });
     assert.equal(create.response.status, 201);
     const id = create.json.account.id;
-    assert.equal(create.json.account.label, "HTTP 测试");
+    assert.equal(create.json.account.label, "138****0001");
+    assert.equal(create.json.account.phoneMasked, "138****0001");
+    assert.equal(create.text.includes("13800000001"), false);
 
     const started = await jsonRequest(app.base, `/api/accounts/${id}/login/start`, {
       method: "POST",
@@ -138,6 +142,38 @@ test("HTTP 登录闭环可用，响应从不泄露 token 或完整手机号", as
     assert.equal(services.text.includes("access_token"), false);
     assert.equal(services.text.includes("13800000001"), false);
 
+    const snapshotBefore = await jsonRequest(
+      app.base,
+      `/api/accounts/${id}/ordered-services/snapshot`,
+    );
+    assert.equal(snapshotBefore.response.status, 200);
+    assert.equal(snapshotBefore.json.cached, true);
+    assert.equal(snapshotBefore.json.services.totalCount, 4);
+    assert.equal(app.driver.serviceFetchCalls.length, 1);
+    assert.equal(snapshotBefore.text.includes("fake-token-"), false);
+
+    const refreshed = await jsonRequest(app.base, `/api/accounts/${id}/refresh`, {
+      method: "POST",
+      body: {},
+    });
+    assert.equal(refreshed.response.status, 200);
+    assert.equal(refreshed.json.account.status, "logged_in");
+    assert.equal(refreshed.json.services.totalCount, 4);
+    assert.equal(refreshed.json.renewal.reason, "manual");
+    assert.equal(refreshed.json.renewal.tokenFingerprintChanged, true);
+    assert.notEqual(
+      refreshed.json.account.tokenFingerprint,
+      snapshotBefore.json.account.tokenFingerprint,
+    );
+    assert.ok(Date.parse(refreshed.json.account.tokenExpiresAt) > Date.now());
+    assert.equal(app.driver.refreshSessionCalls.length, 1);
+    assert.equal(app.driver.refreshSessionCalls[0].forceRenewal, true);
+    assert.equal(app.driver.serviceFetchCalls.length, 2);
+    assert.equal(refreshed.text.includes("fake-token-"), false);
+    assert.equal(refreshed.text.includes("access_token"), false);
+    assert.equal(refreshed.text.includes("refresh_token"), false);
+    assert.equal(refreshed.text.includes("13800000001"), false);
+
     const unsubscribe = await jsonRequest(
       app.base,
       `/api/accounts/${id}/ordered-services/unsubscribe`,
@@ -162,6 +198,13 @@ test("HTTP 登录闭环可用，响应从不泄露 token 或完整手机号", as
     assert.equal(unsubscribe.text.includes("fake-token-"), false);
     assert.equal(unsubscribe.text.includes("access_token"), false);
     assert.equal(unsubscribe.text.includes("13800000001"), false);
+    const snapshotAfter = await jsonRequest(
+      app.base,
+      `/api/accounts/${id}/ordered-services/snapshot`,
+    );
+    assert.equal(snapshotAfter.response.status, 200);
+    assert.equal(snapshotAfter.json.services.totalCount, 3);
+    assert.equal(snapshotAfter.json.services.categories.find((category) => category.key === "addon").count, 0);
 
     const logout = await jsonRequest(app.base, `/api/accounts/${id}/logout`, {
       method: "POST",
@@ -182,12 +225,52 @@ test("HTTP 登录闭环可用，响应从不泄露 token 或完整手机号", as
   }
 });
 
+test("后台关闭接口只接受托盘令牌并触发优雅退出", async () => {
+  let shutdownCalls = 0;
+  const app = await createHttpHarness({
+    controlToken: "test-control-token",
+    onShutdown: () => {
+      shutdownCalls += 1;
+    },
+  });
+  try {
+    const missing = await jsonRequest(app.base, "/api/shutdown", {
+      method: "POST",
+      body: {},
+    });
+    assert.equal(missing.response.status, 403);
+    assert.equal(missing.json.error.code, "CONTROL_FORBIDDEN");
+
+    const wrong = await jsonRequest(app.base, "/api/shutdown", {
+      method: "POST",
+      headers: { "X-Tray-Token": "wrong-token" },
+      body: {},
+    });
+    assert.equal(wrong.response.status, 403);
+    assert.equal(wrong.json.error.code, "CONTROL_FORBIDDEN");
+    assert.equal(shutdownCalls, 0);
+
+    const accepted = await jsonRequest(app.base, "/api/shutdown", {
+      method: "POST",
+      headers: { "X-Tray-Token": "test-control-token" },
+      body: {},
+    });
+    assert.equal(accepted.response.status, 200);
+    assert.equal(accepted.json.ok, true);
+    assert.equal(accepted.json.shuttingDown, true);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(shutdownCalls, 1);
+  } finally {
+    await app.close();
+  }
+});
+
 test("HTTP 接口拒绝跨站、非法 Host、错误 Content-Type 和非法参数", async () => {
   const app = await createHttpHarness();
   try {
     const create = await jsonRequest(app.base, "/api/accounts", {
       method: "POST",
-      body: { label: "安全测试" },
+      body: { phone: "13800000001" },
     });
     const id = create.json.account.id;
     await jsonRequest(app.base, `/api/accounts/${id}/login/start`, {
@@ -198,7 +281,7 @@ test("HTTP 接口拒绝跨站、非法 Host、错误 Content-Type 和非法参�
     const crossSite = await jsonRequest(app.base, "/api/accounts", {
       method: "POST",
       headers: { Origin: "https://evil.example" },
-      body: { label: "不应创建" },
+      body: { phone: "13800000001" },
     });
     assert.equal(crossSite.response.status, 403);
     assert.equal(crossSite.json.error.code, "CROSS_SITE_BLOCKED");
@@ -206,7 +289,7 @@ test("HTTP 接口拒绝跨站、非法 Host、错误 Content-Type 和非法参�
     const wrongType = await jsonRequest(app.base, "/api/accounts", {
       method: "POST",
       headers: { "Content-Type": "text/plain" },
-      body: JSON.stringify({ label: "不应创建" }),
+      body: JSON.stringify({ phone: "13800000001" }),
     });
     assert.equal(wrongType.response.status, 415);
     assert.equal(wrongType.json.error.code, "UNSUPPORTED_MEDIA_TYPE");
@@ -217,6 +300,13 @@ test("HTTP 接口拒绝跨站、非法 Host、错误 Content-Type 和非法参�
     });
     assert.equal(invalidJson.response.status, 400);
     assert.equal(invalidJson.json.error.code, "INVALID_JSON");
+
+    const invalidCreatePhone = await jsonRequest(app.base, "/api/accounts", {
+      method: "POST",
+      body: { phone: "12345" },
+    });
+    assert.equal(invalidCreatePhone.response.status, 400);
+    assert.equal(invalidCreatePhone.json.error.code, "INVALID_PHONE");
 
     const invalidPhone = await jsonRequest(app.base, `/api/accounts/${id}/login/send-sms`, {
       method: "POST",

@@ -107,6 +107,12 @@ export class FakeDriver {
     this.servicesState = createSampleOrderedServices();
     this.unsubscribeCalls = [];
     this.unsubscribeMode = "ok";
+    this.captureSessionCalls = [];
+    this.refreshSessionCalls = [];
+    this.refreshSessionMode = "ok";
+    this.refreshSequence = 0;
+    this.tokenTtlMs = 2 * 60 * 60 * 1000;
+    this.refreshTokenTtlMs = 2 * 60 * 60 * 1000;
   }
 
   describe() {
@@ -122,7 +128,7 @@ export class FakeDriver {
     this.disconnectHandler = handler;
   }
 
-  createSession() {
+  createSession({ token = null, tokenExpiresAt = null, snapshot = null, phone = null } = {}) {
     const id = ++this.nextId;
     const context = {
       closed: false,
@@ -136,7 +142,10 @@ export class FakeDriver {
       page: { fake: true },
       captchaVersion: 0,
       dialogMessages: [],
-      phone: null,
+      phone,
+      token,
+      tokenExpiresAt,
+      snapshot,
     };
     this.openSessions.push(session);
     return session;
@@ -155,7 +164,67 @@ export class FakeDriver {
     }
     this.restoreCalls += 1;
     this.restoredSnapshots.push(storageState);
-    return this.createSession();
+    const local = storageState.origins
+      ?.find((origin) => origin.origin === "https://service.bj.10086.cn")
+      ?.localStorage ?? [];
+    const token = local.find((entry) => entry.name === "access_token")?.value || null;
+    const phone = local.find((entry) => entry.name === "userPhone")?.value || null;
+    const rawExpire = Number(
+      local.find((entry) => entry.name === "access_token_expire")?.value || 0,
+    );
+    return this.createSession({
+      token,
+      tokenExpiresAt: rawExpire > 0 ? new Date(rawExpire).toISOString() : null,
+      snapshot: storageState,
+      phone,
+    });
+  }
+
+  createSessionSnapshot(session, token) {
+    return {
+      cookies: [
+        {
+          name: `sid_${session.id}`,
+          value: token,
+          domain: ".10086.cn",
+          path: "/",
+          expires: -1,
+          httpOnly: true,
+          secure: true,
+          sameSite: "None",
+        },
+      ],
+      origins: [
+        {
+          origin: "https://service.bj.10086.cn",
+          localStorage: [
+            { name: "access_token", value: token },
+            { name: "refresh_token", value: `refresh-${token}` },
+            { name: "userPhone", value: session.phone || "" },
+            {
+              name: "access_token_expire",
+              value: session.tokenExpiresAt
+                ? String(Date.parse(session.tokenExpiresAt))
+                : "",
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  async captureSessionState(session) {
+    this.captureSessionCalls.push(session.id);
+    return {
+      snapshot: session.token
+        ? this.createSessionSnapshot(session, session.token)
+        : session.snapshot || { cookies: [], origins: [] },
+      tokenFingerprint: session.token
+        ? crypto.createHash("sha256").update(session.token).digest("hex").slice(0, 8)
+        : null,
+      tokenExpiresAt: session.tokenExpiresAt || null,
+      refreshTokenPresent: Boolean(session.token),
+    };
   }
 
   async captureCaptcha() {
@@ -208,34 +277,43 @@ export class FakeDriver {
       });
     }
     const token = `fake-token-${session.id}-${session.phone || "unknown"}-secret`;
+    session.token = token;
+    session.tokenExpiresAt = new Date(Date.now() + this.tokenTtlMs).toISOString();
     return {
       ok: true,
       tokenFingerprint: crypto.createHash("sha256").update(token).digest("hex").slice(0, 8),
-      snapshot: {
-        cookies: [
-          {
-            name: `sid_${session.id}`,
-            value: token,
-            domain: ".10086.cn",
-            path: "/",
-            expires: -1,
-            httpOnly: true,
-            secure: true,
-            sameSite: "None",
-          },
-        ],
-        origins: [
-          {
-            origin: "https://service.bj.10086.cn",
-            localStorage: [
-              { name: "access_token", value: token },
-              { name: "refresh_token", value: `refresh-${token}` },
-              { name: "userPhone", value: session.phone || "" },
-            ],
-          },
-        ],
-      },
+      tokenExpiresAt: session.tokenExpiresAt,
+      snapshot: this.createSessionSnapshot(session, token),
     };
+  }
+
+  async refreshSessionAndFetchOrderedServices(
+    session,
+    { forceRenewal = false, previousTokenFingerprint = null, previousTokenExpiresAt = null } = {},
+  ) {
+    this.refreshSessionCalls.push({
+      sessionId: session.id,
+      forceRenewal,
+      previousTokenFingerprint,
+      previousTokenExpiresAt,
+    });
+    if (this.refreshSessionMode === "expired") {
+      throw new PublicError("登录已过期，请重新登录后再续签会话。", {
+        code: "LOGIN_REQUIRED",
+        status: 401,
+      });
+    }
+    if (this.refreshSessionMode === "error") {
+      throw new PublicError("续签会话或刷新已订业务失败，请稍后重试。", {
+        code: "SESSION_RENEWAL_FAILED",
+        status: 502,
+      });
+    }
+    const services = await this.fetchOrderedServices(session);
+    this.refreshSequence += 1;
+    session.token = `fake-token-${session.id}-renewed-${this.refreshSequence}-secret`;
+    session.tokenExpiresAt = new Date(Date.now() + this.refreshTokenTtlMs).toISOString();
+    return { services };
   }
 
   async fetchOrderedServices(session) {
@@ -314,11 +392,11 @@ export async function createTempDataDir() {
   return fs.mkdtemp(path.join(os.tmpdir(), "bj-mobile-query-"));
 }
 
-export async function createService({ dataDir, driver = new FakeDriver() } = {}) {
+export async function createService({ dataDir, driver = new FakeDriver(), serviceOptions = {} } = {}) {
   const dir = dataDir || (await createTempDataDir());
   const box = await SecretBox.open(dir);
   const store = new AccountStore({ dataDir: dir, box });
-  const service = new AccountService({ driver, store, logger: silentLogger });
+  const service = new AccountService({ driver, store, logger: silentLogger, ...serviceOptions });
   await service.init();
   return { dataDir: dir, box, store, driver, service };
 }

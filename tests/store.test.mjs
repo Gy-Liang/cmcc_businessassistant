@@ -21,6 +21,10 @@ test("会话快照经过 AES-256-GCM 加密，篡改后无法解密", async () =
     assert.deepEqual(secondBox.decrypt(encrypted), snapshot);
 
     const store = new AccountStore({ dataDir: dir, box });
+    const servicesSnapshot = {
+      totalCount: 1,
+      categories: [{ key: "addon", name: "增值业务", items: [{ name: "service-snapshot-secret" }] }],
+    };
     await store.save([
       {
         id: "a1",
@@ -28,14 +32,17 @@ test("会话快照经过 AES-256-GCM 加密，篡改后无法解密", async () =
         phoneMasked: "138****0001",
         status: "logged_in",
         sessionSnapshot: snapshot,
+        servicesSnapshot,
         runtime: { shouldNotBeStored: true },
       },
     ]);
     const raw = await fs.readFile(path.join(dir, "accounts.enc.json"), "utf8");
     assert.equal(raw.includes("top-secret-token"), false);
+    assert.equal(raw.includes("service-snapshot-secret"), false);
     assert.equal(raw.includes("shouldNotBeStored"), false);
     const loaded = await store.load();
     assert.deepEqual(loaded[0].sessionSnapshot, snapshot);
+    assert.deepEqual(loaded[0].servicesSnapshot, servicesSnapshot);
     assert.equal("runtime" in loaded[0], false);
   } finally {
     await fs.rm(dir, { recursive: true, force: true });

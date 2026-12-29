@@ -98,6 +98,7 @@ export class AccountStore {
     }
     return parsed.accounts.map((row) => {
       let sessionSnapshot = null;
+      let servicesSnapshot = null;
       if (row.sessionEnc) {
         try {
           sessionSnapshot = this.box.decrypt(row.sessionEnc);
@@ -105,8 +106,15 @@ export class AccountStore {
           throw new Error(`账号会话密文校验失败：${row.id}`);
         }
       }
-      const { sessionEnc: _sessionEnc, ...meta } = row;
-      return { ...meta, sessionSnapshot };
+      if (row.servicesEnc) {
+        try {
+          servicesSnapshot = this.box.decrypt(row.servicesEnc);
+        } catch {
+          throw new Error(`账号业务快照密文校验失败：${row.id}`);
+        }
+      }
+      const { sessionEnc: _sessionEnc, servicesEnc: _servicesEnc, ...meta } = row;
+      return { ...meta, sessionSnapshot, servicesSnapshot };
     });
   }
 
@@ -119,6 +127,7 @@ export class AccountStore {
         const {
           runtime,
           sessionSnapshot,
+          servicesSnapshot,
           captchaImage,
           lastCaptchaAt,
           ...meta
@@ -126,6 +135,7 @@ export class AccountStore {
         return {
           ...meta,
           sessionEnc: sessionSnapshot ? this.box.encrypt(sessionSnapshot) : null,
+          servicesEnc: servicesSnapshot ? this.box.encrypt(servicesSnapshot) : null,
         };
       }),
     };

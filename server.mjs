@@ -1,3 +1,6 @@
+import crypto from "node:crypto";
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { AccountService } from "./src/account-service.mjs";
@@ -28,6 +31,63 @@ const logger = {
   },
 };
 
+function startTrayIcon({ root, port, token }) {
+  if (
+    process.platform !== "win32" ||
+    String(process.env.TRAY_ICON || "true").toLowerCase() === "false"
+  ) {
+    return null;
+  }
+  const trayScript = path.join(root, "scripts", "tray.ps1");
+  if (!existsSync(trayScript)) {
+    logger.log("warn", "未找到系统托盘脚本，已跳过托盘图标");
+    return null;
+  }
+  const powershell = path.join(
+    process.env.SystemRoot || "C:\\Windows",
+    "System32",
+    "WindowsPowerShell",
+    "v1.0",
+    "powershell.exe",
+  );
+  const executable = existsSync(powershell) ? powershell : "powershell.exe";
+  try {
+    const child = spawn(
+      executable,
+      [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Sta",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        trayScript,
+        "-ServerPid",
+        String(process.pid),
+        "-Port",
+        String(port),
+        "-Token",
+        token,
+      ],
+      {
+        cwd: root,
+        stdio: "ignore",
+        windowsHide: true,
+      },
+    );
+    child.on("error", (error) => {
+      logger.log("warn", "系统托盘图标启动失败", { message: error.message });
+    });
+    child.unref();
+    logger.log("info", "系统托盘图标已启动", { pid: child.pid });
+    return child;
+  } catch (error) {
+    logger.log("warn", "系统托盘图标启动失败", { message: error.message });
+    return null;
+  }
+}
+
 async function main() {
   const box = await SecretBox.open(DATA_DIR);
   const store = new AccountStore({ dataDir: DATA_DIR, box });
@@ -35,7 +95,15 @@ async function main() {
   const service = new AccountService({ driver, store, logger });
   await service.init();
 
-  const server = createWebServer({ service, driver, publicDir: PUBLIC_DIR, logger });
+  const controlToken = crypto.randomBytes(24).toString("hex");
+  const server = createWebServer({
+    service,
+    driver,
+    publicDir: PUBLIC_DIR,
+    logger,
+    controlToken,
+    onShutdown: () => void shutdown("tray"),
+  });
 
   let shuttingDown = false;
   async function shutdown(signal) {
@@ -69,6 +137,7 @@ async function main() {
       dataDir: DATA_DIR,
       headless: HEADLESS,
     });
+    startTrayIcon({ root: ROOT, port: PORT, token: controlToken });
   });
 }
 

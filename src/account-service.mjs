@@ -17,6 +17,11 @@ const TRANSIENT_STATUSES = new Set([
   "authenticating",
 ]);
 
+const ACCESS_TOKEN_TTL_MS = 2 * 60 * 60 * 1000;
+const DEFAULT_RENEWAL_GRACE_MS = 60 * 1000;
+const DEFAULT_RENEWAL_RETRY_MS = 5 * 60 * 1000;
+const DEFAULT_MIN_RENEW_DELAY_MS = 1_000;
+
 function nowIso() {
   return new Date().toISOString();
 }
@@ -31,13 +36,26 @@ function shortMessage(value, fallback = "操作未完成，请稍后重试。") 
  * 只有加密后的 storageState（Cookie + localStorage + IndexedDB）会落盘。
  */
 export class AccountService {
-  constructor({ driver, store, logger = console }) {
+  constructor({
+    driver,
+    store,
+    logger = console,
+    autoRenew = true,
+    renewalGraceMs = DEFAULT_RENEWAL_GRACE_MS,
+    renewalRetryMs = DEFAULT_RENEWAL_RETRY_MS,
+    minRenewDelayMs = DEFAULT_MIN_RENEW_DELAY_MS,
+  }) {
     this.driver = driver;
     this.store = store;
     this.logger = logger;
+    this.autoRenewEnabled = autoRenew;
+    this.renewalGraceMs = renewalGraceMs;
+    this.renewalRetryMs = renewalRetryMs;
+    this.minRenewDelayMs = minRenewDelayMs;
     this.accounts = [];
     this.sessions = new Map();
     this.locks = new Map();
+    this.renewTimers = new Map();
     this.saveChain = Promise.resolve();
     this.shuttingDown = false;
     this.driver.setDisconnectHandler?.(() => this.handleBrowserDisconnected());
@@ -59,7 +77,9 @@ export class AccountService {
         loggedOutAt: row.loggedOutAt || null,
         smsSentAt: row.smsSentAt || null,
         tokenFingerprint: row.tokenFingerprint || null,
+        tokenExpiresAt: row.tokenExpiresAt || null,
         sessionSnapshot: row.sessionSnapshot || null,
+        servicesSnapshot: row.servicesSnapshot || null,
         captchaImage: null,
       };
       if (TRANSIENT_STATUSES.has(account.status)) {
@@ -74,9 +94,32 @@ export class AccountService {
         account.error = "没有找到可用的会话快照，请重新登录。";
         changed = true;
       }
+      if (account.status !== "logged_in" && account.servicesSnapshot) {
+        account.servicesSnapshot = null;
+        changed = true;
+      }
+      if (account.status !== "logged_in" && account.tokenExpiresAt) {
+        account.tokenExpiresAt = null;
+        changed = true;
+      }
+      if (
+        account.status === "logged_in" &&
+        account.sessionSnapshot &&
+        !account.tokenExpiresAt
+      ) {
+        const loginMs = Date.parse(account.loggedInAt || "");
+        if (Number.isFinite(loginMs)) {
+          // 兼容升级前的会话快照：当前官方 access token 固定有效 2 小时。
+          account.tokenExpiresAt = new Date(loginMs + ACCESS_TOKEN_TTL_MS).toISOString();
+          changed = true;
+        }
+      }
       return account;
     });
     if (changed) await this.persist();
+    for (const account of this.accounts) {
+      if (account.status === "logged_in") this.scheduleAutoRenew(account);
+    }
     this.logger.log("info", "账号存储已载入", { accounts: this.accounts.length });
   }
 
@@ -94,6 +137,7 @@ export class AccountService {
       loggedOutAt: account.loggedOutAt,
       smsSentAt: account.smsSentAt,
       tokenFingerprint: account.tokenFingerprint,
+      tokenExpiresAt: account.tokenExpiresAt,
       hasSession: Boolean(account.sessionSnapshot),
     };
   }
@@ -130,13 +174,15 @@ export class AccountService {
     });
   }
 
-  async createAccount(rawLabel) {
-    const label = normalizeLabel(rawLabel, `账号 ${this.accounts.length + 1}`);
+  async createAccount(rawPhone) {
+    const phone = normalizePhone(rawPhone);
+    const phoneMasked = maskPhone(phone);
     const timestamp = nowIso();
     const account = {
       id: crypto.randomUUID(),
-      label,
-      phoneMasked: null,
+      // label 继续保留用于兼容旧数据和内部兜底，界面只展示脱敏手机号。
+      label: phoneMasked,
+      phoneMasked,
       status: "idle",
       error: null,
       createdAt: timestamp,
@@ -145,7 +191,9 @@ export class AccountService {
       loggedOutAt: null,
       smsSentAt: null,
       tokenFingerprint: null,
+      tokenExpiresAt: null,
       sessionSnapshot: null,
+      servicesSnapshot: null,
       captchaImage: null,
     };
     this.accounts.push(account);
@@ -161,11 +209,13 @@ export class AccountService {
   }
 
   async resetLoginState(account) {
+    this.clearAutoRenew(account.id);
     await this.closeActiveSession(account.id);
     account.sessionSnapshot = null;
+    account.servicesSnapshot = null;
     account.status = "starting";
     account.error = null;
-    account.phoneMasked = null;
+    account.tokenExpiresAt = null;
     account.tokenFingerprint = null;
     account.loggedInAt = null;
     account.loggedOutAt = null;
@@ -253,8 +303,10 @@ export class AccountService {
   }
 
   async markSessionFailure(account, error) {
+    this.clearAutoRenew(account.id);
     account.status = "error";
     account.error = shortMessage(error.message);
+    account.tokenExpiresAt = null;
     account.captchaImage = null;
     account.smsSentAt = null;
     account.updatedAt = nowIso();
@@ -311,6 +363,7 @@ export class AccountService {
       }
 
       account.phoneMasked = maskPhone(phone);
+      account.label = account.phoneMasked;
       account.status = "awaiting_password";
       account.smsSentAt = nowIso();
       account.captchaImage = null;
@@ -358,17 +411,217 @@ export class AccountService {
 
       account.sessionSnapshot = result.snapshot;
       account.tokenFingerprint = result.tokenFingerprint;
+      account.tokenExpiresAt = result.tokenExpiresAt || null;
       account.status = "logged_in";
       account.error = null;
       account.loggedInAt = nowIso();
       account.loggedOutAt = null;
       account.updatedAt = nowIso();
       await this.persist();
+      this.scheduleAutoRenew(account);
       this.logger.log("info", "账号登录成功，独立会话已加密保存", {
         accountId: id,
         phone: account.phoneMasked,
       });
       return { account: this.getPublic(account) };
+    });
+  }
+
+  getTokenExpiryMs(account) {
+    const stored = Date.parse(account.tokenExpiresAt || "");
+    if (Number.isFinite(stored)) return stored;
+    const loginMs = Date.parse(account.loggedInAt || "");
+    return Number.isFinite(loginMs) ? loginMs + ACCESS_TOKEN_TTL_MS : null;
+  }
+
+  clearAutoRenew(id) {
+    const timer = this.renewTimers.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      this.renewTimers.delete(id);
+    }
+  }
+
+  scheduleAutoRenew(account, { delayMs = null } = {}) {
+    this.clearAutoRenew(account.id);
+    if (
+      !this.autoRenewEnabled ||
+      this.shuttingDown ||
+      account.status !== "logged_in" ||
+      !account.sessionSnapshot
+    ) {
+      return;
+    }
+    let delay = delayMs;
+    if (delay === null) {
+      const expiresAtMs = this.getTokenExpiryMs(account);
+      if (!expiresAtMs) return;
+      delay = expiresAtMs + this.renewalGraceMs - Date.now();
+    }
+    delay = Math.max(delay, this.minRenewDelayMs);
+    const timer = setTimeout(() => {
+      this.renewTimers.delete(account.id);
+      if (!this.shuttingDown) void this.runAutoRenew(account.id);
+    }, delay);
+    timer.unref?.();
+    this.renewTimers.set(account.id, timer);
+    this.logger.log("info", "已安排会话自动续签", {
+      accountId: account.id,
+      nextRenewAt: new Date(Date.now() + delay).toISOString(),
+    });
+  }
+
+  async runAutoRenew(id) {
+    const account = this.accounts.find((item) => item.id === id);
+    if (!account || account.status !== "logged_in" || !account.sessionSnapshot) return;
+    try {
+      await this.refreshSessionAndServices(id, { reason: "auto", onlyIfDue: true });
+    } catch (error) {
+      if (this.shuttingDown) return;
+      const current = this.accounts.find((item) => item.id === id);
+      if (current?.status === "logged_in") {
+        this.scheduleAutoRenew(current, { delayMs: this.renewalRetryMs });
+        this.logger.log("warn", "自动续签失败，将稍后重试", {
+          accountId: id,
+          code: error instanceof PublicError ? error.code : "UNEXPECTED_ERROR",
+        });
+      }
+    }
+  }
+
+  async captureSession(account, session) {
+    const captured = await this.driver.captureSessionState(session);
+    if (!captured?.snapshot || !captured.tokenFingerprint) {
+      throw new Error("未找到可用于保存的登录凭证。");
+    }
+    account.sessionSnapshot = captured.snapshot;
+    account.tokenFingerprint = captured.tokenFingerprint;
+    account.tokenExpiresAt = captured.tokenExpiresAt || null;
+    account.updatedAt = nowIso();
+    return captured;
+  }
+
+  async tryCaptureSession(account, session, context) {
+    if (!session) return false;
+    try {
+      await this.captureSession(account, session);
+      return true;
+    } catch (error) {
+      this.logger.log("warn", `${context}保存最新会话快照失败`, {
+        accountId: account.id,
+        message: String(error.message || "").split("\n")[0].slice(0, 160),
+      });
+      return false;
+    }
+  }
+
+  async invalidateLogin(account, message = "登录已过期，请重新登录。") {
+    await this.closeActiveSession(account.id);
+    this.clearAutoRenew(account.id);
+    account.sessionSnapshot = null;
+    account.servicesSnapshot = null;
+    account.tokenFingerprint = null;
+    account.tokenExpiresAt = null;
+    account.status = "logged_out";
+    account.error = message;
+    account.loggedInAt = null;
+    account.loggedOutAt = nowIso();
+    account.smsSentAt = null;
+    account.captchaImage = null;
+    account.updatedAt = nowIso();
+    await this.persist();
+  }
+
+  async refreshSessionAndServices(id, { reason = "manual", onlyIfDue = false } = {}) {
+    return this.withLock(id, async () => {
+      const account = this.requireAccount(id);
+      if (account.status !== "logged_in" || !account.sessionSnapshot) {
+        throw new PublicError("登录已过期，请重新登录后再刷新会话。", {
+          code: "LOGIN_REQUIRED",
+          status: 401,
+        });
+      }
+
+      if (onlyIfDue) {
+        const expiresAtMs = this.getTokenExpiryMs(account);
+        if (
+          expiresAtMs &&
+          expiresAtMs + this.renewalGraceMs > Date.now()
+        ) {
+          this.scheduleAutoRenew(account);
+          return {
+            account: this.getPublic(account),
+            services: account.servicesSnapshot || null,
+            renewal: { reason, skipped: true, tokenExpiresAt: account.tokenExpiresAt },
+          };
+        }
+      }
+
+      let session = this.sessions.get(id);
+      let restored = false;
+      const previousFingerprint = account.tokenFingerprint;
+      try {
+        if (!session) {
+          session = await this.driver.restoreSession({ storageState: account.sessionSnapshot });
+          this.sessions.set(id, session);
+          restored = true;
+        }
+        const result = await this.driver.refreshSessionAndFetchOrderedServices(session, {
+          forceRenewal: reason === "manual",
+          previousTokenFingerprint: previousFingerprint,
+          previousTokenExpiresAt: account.tokenExpiresAt,
+        });
+        const captured = await this.captureSession(account, session);
+        account.servicesSnapshot = result.services;
+        account.updatedAt = nowIso();
+        await this.persist();
+
+        const expiresAtMs = this.getTokenExpiryMs(account);
+        if (expiresAtMs && expiresAtMs > Date.now()) {
+          this.scheduleAutoRenew(account);
+        } else {
+          this.scheduleAutoRenew(account, { delayMs: this.renewalRetryMs });
+          this.logger.log("warn", "续签流程完成但令牌到期时间仍未更新", {
+            accountId: id,
+            reason,
+            restored,
+          });
+        }
+        this.logger.log("info", "会话续签并刷新已订业务完成", {
+          accountId: id,
+          phone: account.phoneMasked,
+          reason,
+          restored,
+          tokenFingerprintChanged: previousFingerprint !== captured.tokenFingerprint,
+          total: result.services.totalCount,
+          tokenExpiresAt: account.tokenExpiresAt,
+        });
+        return {
+          account: this.getPublic(account),
+          services: result.services,
+          renewal: {
+            reason,
+            skipped: false,
+            tokenFingerprintChanged: previousFingerprint !== captured.tokenFingerprint,
+            tokenExpiresAt: account.tokenExpiresAt,
+          },
+        };
+      } catch (error) {
+        if (error instanceof PublicError && error.code === "LOGIN_REQUIRED") {
+          await this.invalidateLogin(account, "登录已过期，请重新登录。");
+          this.logger.log("warn", "续签会话时发现登录已过期", { accountId: id, reason });
+          throw error;
+        }
+        if (await this.tryCaptureSession(account, session, "续签失败后")) {
+          await this.persist().catch(() => {});
+        }
+        this.logger.log("warn", "会话续签或刷新已订业务失败", {
+          accountId: id,
+          reason,
+          code: error instanceof PublicError ? error.code : "UNEXPECTED_ERROR",
+        });
+        throw error;
+      }
     });
   }
 
@@ -394,8 +647,11 @@ export class AccountService {
       } catch (error) {
         if (error instanceof PublicError && error.code === "LOGIN_REQUIRED") {
           await this.closeActiveSession(id);
+          this.clearAutoRenew(id);
           account.sessionSnapshot = null;
+          account.servicesSnapshot = null;
           account.tokenFingerprint = null;
+          account.tokenExpiresAt = null;
           account.status = "logged_out";
           account.error = "登录已过期，请重新登录。";
           account.loggedInAt = null;
@@ -406,6 +662,9 @@ export class AccountService {
           await this.persist();
           this.logger.log("warn", "登录已过期，查询已订业务前需要重新登录", { accountId: id });
         } else {
+          if (await this.tryCaptureSession(account, session, "查询失败后")) {
+            await this.persist().catch(() => {});
+          }
           this.logger.log("warn", "读取已订业务失败", {
             accountId: id,
             code: error instanceof PublicError ? error.code : "UNEXPECTED_ERROR",
@@ -414,8 +673,11 @@ export class AccountService {
         throw error;
       }
 
+      await this.tryCaptureSession(account, session, "查询后");
       account.updatedAt = nowIso();
+      account.servicesSnapshot = services;
       await this.persist();
+      this.scheduleAutoRenew(account);
       this.logger.log("info", "已订业务查询完成", {
         accountId: id,
         phone: account.phoneMasked,
@@ -424,6 +686,21 @@ export class AccountService {
       });
       return { account: this.getPublic(account), services };
     });
+  }
+
+  getOrderedServicesSnapshot(id) {
+    const account = this.requireAccount(id);
+    if (account.status !== "logged_in") {
+      throw new PublicError("登录已过期，请重新登录后再查看已订业务快照。", {
+        code: "LOGIN_REQUIRED",
+        status: 401,
+      });
+    }
+    return {
+      account: this.getPublic(account),
+      services: account.servicesSnapshot || null,
+      cached: Boolean(account.servicesSnapshot),
+    };
   }
 
   async unsubscribeOrderedService(id, rawTarget) {
@@ -457,8 +734,11 @@ export class AccountService {
       } catch (error) {
         if (error instanceof PublicError && error.code === "LOGIN_REQUIRED") {
           await this.closeActiveSession(id);
+          this.clearAutoRenew(id);
           account.sessionSnapshot = null;
+          account.servicesSnapshot = null;
           account.tokenFingerprint = null;
+          account.tokenExpiresAt = null;
           account.status = "logged_out";
           account.error = "登录已过期，请重新登录。";
           account.loggedInAt = null;
@@ -469,12 +749,21 @@ export class AccountService {
           await this.persist();
           this.logger.log("warn", "登录已过期，办理退订前需要重新登录", { accountId: id });
         } else {
+          if (await this.tryCaptureSession(account, session, "退订失败后")) {
+            await this.persist().catch(() => {});
+            this.scheduleAutoRenew(account);
+          }
           this.logger.log("warn", "已订业务退订失败", {
             accountId: id,
             code: error instanceof PublicError ? error.code : "UNEXPECTED_ERROR",
           });
         }
         throw error;
+      }
+
+      if (await this.tryCaptureSession(account, session, "退订后")) {
+        await this.persist().catch(() => {});
+        this.scheduleAutoRenew(account);
       }
 
       if (!result.ok) {
@@ -494,7 +783,9 @@ export class AccountService {
       }
 
       account.updatedAt = nowIso();
+      account.servicesSnapshot = result.services || null;
       await this.persist();
+      this.scheduleAutoRenew(account);
       this.logger.log("info", "已订业务退订成功", {
         accountId: id,
         phone: account.phoneMasked,
@@ -515,9 +806,12 @@ export class AccountService {
   async logout(id) {
     return this.withLock(id, async () => {
       const account = this.requireAccount(id);
+      this.clearAutoRenew(id);
       await this.closeActiveSession(id);
       account.sessionSnapshot = null;
+      account.servicesSnapshot = null;
       account.tokenFingerprint = null;
+      account.tokenExpiresAt = null;
       account.status = "logged_out";
       account.error = null;
       account.loggedInAt = null;
@@ -534,6 +828,7 @@ export class AccountService {
   async removeAccount(id) {
     return this.withLock(id, async () => {
       const account = this.requireAccount(id);
+      this.clearAutoRenew(id);
       await this.closeActiveSession(id);
       this.accounts = this.accounts.filter((item) => item.id !== id);
       await this.persist();
@@ -564,6 +859,8 @@ export class AccountService {
 
   async shutdown() {
     this.shuttingDown = true;
+    for (const timer of this.renewTimers.values()) clearTimeout(timer);
+    this.renewTimers.clear();
     await this.saveChain.catch(() => {});
     const sessions = [...this.sessions.values()];
     this.sessions.clear();

@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
+import crypto from "node:crypto";
 import { isPublicError, PublicError } from "./errors.mjs";
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -129,7 +130,14 @@ function methodNotAllowed() {
   });
 }
 
-export function createWebServer({ service, driver, publicDir, logger = console }) {
+export function createWebServer({
+  service,
+  driver,
+  publicDir,
+  logger = console,
+  controlToken = null,
+  onShutdown = null,
+}) {
   return http.createServer(async (req, res) => {
     try {
       assertLocalRequest(req);
@@ -140,6 +148,26 @@ export function createWebServer({ service, driver, publicDir, logger = console }
       if (pathname.startsWith("/api/")) {
         const segments = decodePathname(pathname);
         const parts = segments.slice(1);
+
+        if (parts.length === 1 && parts[0] === "shutdown") {
+          if (method !== "POST") throw methodNotAllowed();
+          const provided = String(req.headers["x-tray-token"] || "");
+          const expected = String(controlToken || "");
+          const matches =
+            expected.length > 0 &&
+            provided.length === expected.length &&
+            crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(expected));
+          if (!matches) {
+            throw new PublicError("只有本机托盘程序可以关闭后台服务。", {
+              code: "CONTROL_FORBIDDEN",
+              status: 403,
+            });
+          }
+          await readJsonBody(req);
+          sendJson(res, 200, { ok: true, shuttingDown: true });
+          if (onShutdown) setImmediate(() => onShutdown());
+          return;
+        }
 
         if (parts.length === 1 && parts[0] === "health") {
           if (method !== "GET") throw methodNotAllowed();
@@ -165,7 +193,7 @@ export function createWebServer({ service, driver, publicDir, logger = console }
           }
           if (method === "POST") {
             const body = await readJsonBody(req);
-            const account = await service.createAccount(body.label);
+            const account = await service.createAccount(body.phone);
             sendJson(res, 201, { account });
             return;
           }
@@ -192,9 +220,30 @@ export function createWebServer({ service, driver, publicDir, logger = console }
           return;
         }
 
+        if (tail.length === 1 && tail[0] === "refresh") {
+          if (method !== "POST") throw methodNotAllowed();
+          await readJsonBody(req);
+          sendJson(
+            res,
+            200,
+            await service.refreshSessionAndServices(accountId, { reason: "manual" }),
+          );
+          return;
+        }
+
         if (tail.length === 1 && tail[0] === "ordered-services") {
           if (method !== "GET") throw methodNotAllowed();
           sendJson(res, 200, await service.getOrderedServices(accountId));
+          return;
+        }
+
+        if (
+          tail.length === 2 &&
+          tail[0] === "ordered-services" &&
+          tail[1] === "snapshot"
+        ) {
+          if (method !== "GET") throw methodNotAllowed();
+          sendJson(res, 200, service.getOrderedServicesSnapshot(accountId));
           return;
         }
 

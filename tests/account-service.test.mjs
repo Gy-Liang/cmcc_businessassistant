@@ -11,14 +11,23 @@ import {
   loginAccount,
 } from "./helpers.mjs";
 
+async function waitFor(predicate, timeoutMs = 2_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error("等待自动续签超时");
+}
+
 test("多个账号各自登录，独立持有 token，且可在重启后恢复", async () => {
   const dataDir = await createTempDataDir();
   const driver = new FakeDriver();
   const first = await createService({ dataDir, driver });
   let second = null;
   try {
-    const a = await first.service.createAccount("主号");
-    const b = await first.service.createAccount("家人");
+    const a = await first.service.createAccount("13800000001");
+    const b = await first.service.createAccount("13900001234");
     assert.notEqual(a.id, b.id);
 
     await loginAccount(first.service, a.id, {
@@ -104,7 +113,7 @@ test("多个账号各自登录，独立持有 token，且可在重启后恢复",
 test("图形码错误可原地重试，短信发送失败结束会话；密码错误保留重试，异常则结束会话", async () => {
   const harness = await createService();
   try {
-    const account = await harness.service.createAccount("异常测试");
+    const account = await harness.service.createAccount("13800000001");
 
     const started = await harness.service.startLogin(account.id);
     assert.equal(started.account.status, "awaiting_sms");
@@ -172,7 +181,7 @@ test("未完成的流程在重启后回到未登录；浏览器断开后登录�
   const first = await createService({ dataDir });
   let second = null;
   try {
-    const account = await first.service.createAccount("重启恢复");
+    const account = await first.service.createAccount("13800000001");
     await first.service.startLogin(account.id);
     await first.service.sendSms(account.id, { phone: "13800000001", captcha: "1234" });
     first.service.accounts[0].status = "awaiting_password";
@@ -202,9 +211,21 @@ test("未完成的流程在重启后回到未登录；浏览器断开后登录�
 test("输入校验不会触发浏览器流程，也不会接受不合法的请求", async () => {
   const harness = await createService();
   try {
-    const account = await harness.service.createAccount("  控制字符\u0000会被清理  ");
-    assert.equal(account.label, "控制字符会被清理");
-    await harness.service.startLogin(account.id);
+    await assert.rejects(
+      harness.service.createAccount("12345"),
+      (error) => error instanceof PublicError && error.code === "INVALID_PHONE",
+    );
+    const account = await harness.service.createAccount("13800000001");
+    assert.equal(account.label, "138****0001");
+    assert.equal(account.phoneMasked, "138****0001");
+    const rawAccountData = await fs.readFile(
+      path.join(harness.dataDir, "accounts.enc.json"),
+      "utf8",
+    );
+    assert.equal(rawAccountData.includes("13800000001"), false);
+    const started = await harness.service.startLogin(account.id);
+    // 手机号从创建起就绑定在账号上，重新开始登录期间仍用它展示和切换账号。
+    assert.equal(started.account.phoneMasked, "138****0001");
     const before = harness.driver.smsRequests.length;
     await assert.rejects(
       harness.service.sendSms(account.id, { phone: "12345", captcha: "1234" }),
@@ -237,7 +258,7 @@ test("已订业务查询复用登录会话，重启后从独立加密快照恢�
   const first = await createService({ dataDir, driver: firstDriver });
   let second = null;
   try {
-    const account = await first.service.createAccount("业务查询");
+    const account = await first.service.createAccount("13800000001");
     await assert.rejects(
       first.service.getOrderedServices(account.id),
       (error) => error instanceof PublicError && error.code === "LOGIN_REQUIRED",
@@ -324,7 +345,7 @@ test("已订业务查询复用登录会话，重启后从独立加密快照恢�
 test("退订通过官方流程只执行一次，成功刷新列表，拒绝/未知/登录过期都有明确结果", async () => {
   const harness = await createService();
   try {
-    const account = await harness.service.createAccount("退订流程");
+    const account = await harness.service.createAccount("13800000001");
     const target = {
       name: "示例增值业务",
       fee: "￥5元/月",
@@ -405,6 +426,184 @@ test("退订通过官方流程只执行一次，成功刷新列表，拒绝/未�
       (error) => error instanceof PublicError && error.code === "LOGIN_REQUIRED",
     );
     assert.equal(harness.driver.unsubscribeCalls.length, calls);
+  } finally {
+    await cleanupHarness(harness);
+  }
+});
+
+test("已订业务快照无需访问官方页面即可读取，重启恢复，退出与重新登录后清空", async () => {
+  const dataDir = await createTempDataDir();
+  const first = await createService({ dataDir });
+  let second = null;
+  try {
+    const account = await first.service.createAccount("13800000001");
+    await loginAccount(first.service, account.id);
+
+    let snapshot = first.service.getOrderedServicesSnapshot(account.id);
+    assert.equal(snapshot.cached, false);
+    assert.equal(snapshot.services, null);
+    assert.equal(first.driver.serviceFetchCalls.length, 0);
+
+    await first.service.getOrderedServices(account.id);
+    assert.equal(first.driver.serviceFetchCalls.length, 1);
+    snapshot = first.service.getOrderedServicesSnapshot(account.id);
+    assert.equal(snapshot.cached, true);
+    assert.equal(snapshot.services.totalCount, 4);
+    // 读取快照不能再触发官方查询。
+    assert.equal(first.driver.serviceFetchCalls.length, 1);
+
+    // 主动刷新失败时保留已有快照，页面仍可展示上次结果。
+    first.driver.serviceMode = "error";
+    await assert.rejects(
+      first.service.getOrderedServices(account.id),
+      (error) => error instanceof PublicError && error.code === "ORDERED_SERVICES_FAILED",
+    );
+    assert.equal(first.driver.serviceFetchCalls.length, 2);
+    snapshot = first.service.getOrderedServicesSnapshot(account.id);
+    assert.equal(snapshot.cached, true);
+    assert.equal(snapshot.services.totalCount, 4);
+
+    await first.service.shutdown();
+    second = await createService({ dataDir, driver: new FakeDriver() });
+    snapshot = second.service.getOrderedServicesSnapshot(account.id);
+    assert.equal(snapshot.cached, true);
+    assert.equal(snapshot.services.totalCount, 4);
+    assert.equal(second.driver.serviceFetchCalls.length, 0);
+    assert.equal(second.driver.restoreCalls, 0);
+    assert.equal(second.service.sessions.size, 0);
+    const persisted = await second.store.load();
+    assert.equal(persisted[0].servicesSnapshot.totalCount, 4);
+
+    // 重新登录先清空快照；登录成功后不会自动查询，快照为空，等待用户手动查询。
+    await second.service.startLogin(account.id);
+    assert.equal(second.service.accounts[0].servicesSnapshot, null);
+    await second.service.sendSms(account.id, { phone: "13800000001", captcha: "1234" });
+    await second.service.verifyPassword(account.id, "123456");
+    snapshot = second.service.getOrderedServicesSnapshot(account.id);
+    assert.equal(snapshot.cached, false);
+    assert.equal(snapshot.services, null);
+    assert.equal(second.driver.serviceFetchCalls.length, 0);
+
+    await second.service.getOrderedServices(account.id);
+    assert.equal(second.service.getOrderedServicesSnapshot(account.id).cached, true);
+    await second.service.logout(account.id);
+    assert.equal(second.service.accounts[0].servicesSnapshot, null);
+    assert.equal((await second.store.load())[0].servicesSnapshot, null);
+  } finally {
+    if (second) await cleanupHarness(second);
+    else await cleanupHarness(first);
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("手动刷新会续签会话、查询一次已订业务并更新加密快照和到期时间", async () => {
+  const harness = await createService();
+  try {
+    const account = await harness.service.createAccount("13800000001");
+    await loginAccount(harness.service, account.id);
+    const before = harness.service.list()[0];
+    const result = await harness.service.refreshSessionAndServices(account.id, {
+      reason: "manual",
+    });
+
+    assert.equal(result.services.totalCount, 4);
+    assert.equal(result.renewal.reason, "manual");
+    assert.equal(result.renewal.skipped, false);
+    assert.equal(result.renewal.tokenFingerprintChanged, true);
+    assert.notEqual(result.account.tokenFingerprint, before.tokenFingerprint);
+    assert.ok(Date.parse(result.account.tokenExpiresAt) > Date.now());
+    assert.equal(harness.driver.refreshSessionCalls.length, 1);
+    assert.equal(harness.driver.refreshSessionCalls[0].forceRenewal, true);
+    assert.equal(harness.driver.refreshSessionCalls[0].previousTokenFingerprint, before.tokenFingerprint);
+    assert.equal(harness.driver.serviceFetchCalls.length, 1);
+    assert.ok(
+      harness.service.accounts[0].sessionSnapshot.cookies[0].value.includes("renewed-1"),
+    );
+    assert.equal(
+      harness.service.getOrderedServicesSnapshot(account.id).services.totalCount,
+      4,
+    );
+    assert.equal(harness.driver.serviceFetchCalls.length, 1);
+
+    const persisted = (await harness.store.load())[0];
+    assert.equal(persisted.tokenFingerprint, result.account.tokenFingerprint);
+    assert.equal(persisted.tokenExpiresAt, result.account.tokenExpiresAt);
+    assert.equal(persisted.servicesSnapshot.totalCount, 4);
+    assert.equal(JSON.stringify(result).includes("fake-token-"), false);
+  } finally {
+    await cleanupHarness(harness);
+  }
+});
+
+test("访问令牌到期后自动续签并只查询一次已订业务，然后重新安排下一次续签", async () => {
+  const harness = await createService({
+    serviceOptions: {
+      renewalGraceMs: 20,
+      minRenewDelayMs: 10,
+      renewalRetryMs: 50,
+    },
+  });
+  try {
+    harness.driver.tokenTtlMs = 60;
+    const account = await harness.service.createAccount("13800000001");
+    await loginAccount(harness.service, account.id);
+    const originalFingerprint = harness.service.list()[0].tokenFingerprint;
+
+    await waitFor(
+      () =>
+        harness.driver.refreshSessionCalls.length === 1 &&
+        harness.driver.serviceFetchCalls.length === 1 &&
+        harness.service.accounts[0].tokenFingerprint !== originalFingerprint &&
+        harness.service.renewTimers.has(account.id),
+    );
+    assert.equal(harness.driver.refreshSessionCalls[0].forceRenewal, false);
+    assert.equal(harness.service.accounts[0].status, "logged_in");
+    assert.equal(harness.service.accounts[0].servicesSnapshot.totalCount, 4);
+    assert.ok(
+      harness.service.accounts[0].sessionSnapshot.cookies[0].value.includes("renewed-1"),
+    );
+    assert.ok(Date.parse(harness.service.accounts[0].tokenExpiresAt) > Date.now() + 60_000);
+    assert.equal(harness.service.renewTimers.has(account.id), true);
+    assert.equal(harness.driver.serviceFetchCalls.length, 1);
+  } finally {
+    await cleanupHarness(harness);
+  }
+});
+
+test("刷新失败时保留账号与旧快照，登录过期时清理会话、快照和自动续签任务", async () => {
+  const harness = await createService();
+  try {
+    const account = await harness.service.createAccount("13800000001");
+    await loginAccount(harness.service, account.id);
+    await harness.service.getOrderedServices(account.id);
+    const before = harness.service.list()[0];
+
+    harness.driver.refreshSessionMode = "error";
+    await assert.rejects(
+      harness.service.refreshSessionAndServices(account.id, { reason: "manual" }),
+      (error) =>
+        error instanceof PublicError && error.code === "SESSION_RENEWAL_FAILED",
+    );
+    let current = harness.service.list()[0];
+    assert.equal(current.status, "logged_in");
+    assert.equal(harness.service.accounts[0].servicesSnapshot.totalCount, 4);
+    assert.equal(current.tokenFingerprint, before.tokenFingerprint);
+    assert.equal(harness.service.getOrderedServicesSnapshot(account.id).services.totalCount, 4);
+    assert.equal(harness.driver.serviceFetchCalls.length, 1);
+
+    harness.driver.refreshSessionMode = "expired";
+    await assert.rejects(
+      harness.service.refreshSessionAndServices(account.id, { reason: "manual" }),
+      (error) => error instanceof PublicError && error.code === "LOGIN_REQUIRED",
+    );
+    current = harness.service.list()[0];
+    assert.equal(current.status, "logged_out");
+    assert.equal(current.error, "登录已过期，请重新登录。");
+    assert.equal(harness.service.accounts[0].sessionSnapshot, null);
+    assert.equal(harness.service.accounts[0].servicesSnapshot, null);
+    assert.equal(current.tokenExpiresAt, null);
+    assert.equal(current.tokenFingerprint, null);
+    assert.equal(harness.service.renewTimers.has(account.id), false);
   } finally {
     await cleanupHarness(harness);
   }

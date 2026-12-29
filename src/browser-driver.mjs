@@ -11,10 +11,26 @@ import {
 
 export const TARGET_URL = "https://service.bj.10086.cn/m/packageQuery/index.action";
 export const SERVICE_PAGE_URL = "https://service.bj.10086.cn/nwt/portal/packageQuery";
+const SHOW_INDEX_URL = "https://service.bj.10086.cn/nwt/portal/showIndex";
 const TARGET_PATH = "/nwt/portal/packageQuery";
 const LOGIN_HOST = "login.10086.cn";
 const LOGIN_PATH = "/html/bj/touch.html";
 const SERVICE_HOST = "service.bj.10086.cn";
+
+function tokenFingerprint(token) {
+  return crypto.createHash("sha256").update(token).digest("hex").slice(0, 8);
+}
+
+function jwtExpiresAtMs(token) {
+  try {
+    const parts = String(token || "").split(".");
+    if (parts.length !== 3) return null;
+    const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+    return typeof payload.exp === "number" ? payload.exp * 1000 : null;
+  } catch {
+    return null;
+  }
+}
 
 const SEND_ERROR_MESSAGES = {
   "1": "短信随机密码暂时不能发送，请一分钟后再试。",
@@ -339,6 +355,61 @@ export class BrowserDriver {
     }
   }
 
+  async readSessionTokenState(page) {
+    const state = await page
+      .evaluate(() => {
+        try {
+          const getItem = window.localStorage.getItem.bind(window.localStorage);
+          const accessToken = getItem("access_token");
+          const rawExpire = Number(getItem("access_token_expire"));
+          return {
+            accessToken: accessToken || null,
+            refreshTokenPresent: Boolean(getItem("refresh_token")),
+            expiresAtMs:
+              Number.isFinite(rawExpire) && rawExpire > 0 ? rawExpire : null,
+          };
+        } catch {
+          return { accessToken: null, refreshTokenPresent: false, expiresAtMs: null };
+        }
+      })
+      .catch(() => ({ accessToken: null, refreshTokenPresent: false, expiresAtMs: null }));
+    const expiresAtMs = state.expiresAtMs || jwtExpiresAtMs(state.accessToken);
+    return {
+      ...state,
+      expiresAtMs,
+      tokenFingerprint: state.accessToken ? tokenFingerprint(state.accessToken) : null,
+    };
+  }
+
+  async waitForSessionTokenState(page, timeoutMs) {
+    const deadline = Date.now() + timeoutMs;
+    let state = null;
+    while (Date.now() < deadline) {
+      state = await this.readSessionTokenState(page);
+      if (state.accessToken) return state;
+      let hostname = "";
+      try {
+        hostname = new URL(page.url()).hostname;
+      } catch {
+        hostname = "";
+      }
+      if (hostname === LOGIN_HOST) return state;
+      await page.waitForTimeout(250).catch(() => {});
+    }
+    return state;
+  }
+
+  async captureSessionState(session) {
+    const state = await this.readSessionTokenState(session.page);
+    const snapshot = await session.context.storageState({ indexedDB: true });
+    return {
+      snapshot,
+      tokenFingerprint: state.tokenFingerprint,
+      tokenExpiresAt: state.expiresAtMs ? new Date(state.expiresAtMs).toISOString() : null,
+      refreshTokenPresent: state.refreshTokenPresent,
+    };
+  }
+
   async waitForAccessToken(page, timeoutMs) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
@@ -353,10 +424,13 @@ export class BrowserDriver {
   async captureLoggedInResult(session, accessToken) {
     try {
       const snapshot = await session.context.storageState({ indexedDB: true });
+      const state = await this.readSessionTokenState(session.page).catch(() => null);
+      const expiresAtMs = state?.expiresAtMs || jwtExpiresAtMs(accessToken);
       return {
         ok: true,
         snapshot,
-        tokenFingerprint: crypto.createHash("sha256").update(accessToken).digest("hex").slice(0, 8),
+        tokenFingerprint: tokenFingerprint(accessToken),
+        tokenExpiresAt: expiresAtMs ? new Date(expiresAtMs).toISOString() : null,
       };
     } catch (error) {
       this.logger.log("error", "登录成功但保存会话快照失败", { message: error.message });
@@ -663,6 +737,110 @@ export class BrowserDriver {
     }
   }
 
+  async waitForTokenFingerprintChange(page, previousFingerprint, timeoutMs) {
+    const deadline = Date.now() + timeoutMs;
+    let state = await this.readSessionTokenState(page);
+    while (Date.now() < deadline) {
+      if (state?.tokenFingerprint && state.tokenFingerprint !== previousFingerprint) {
+        return state;
+      }
+      let hostname = "";
+      try {
+        hostname = new URL(page.url()).hostname;
+      } catch {
+        hostname = "";
+      }
+      if (hostname === LOGIN_HOST) return state;
+      await page.waitForTimeout(300).catch(() => {});
+      state = await this.readSessionTokenState(page);
+    }
+    return state;
+  }
+
+  /**
+   * 续签会话并读取一次已订业务。手动刷新时通过官方页面的过期判断触发官方自身续签；
+   * 自动到期续签则直接进入业务页，由官方路由在发现令牌过期后自行续签。
+   * 不在本方法中保存快照，调用方负责在成功或失败后捕获最新 storageState。
+   */
+  async refreshSessionAndFetchOrderedServices(
+    session,
+    { forceRenewal = false, previousTokenFingerprint = null, previousTokenExpiresAt = null } = {},
+  ) {
+    this.assertPage(session);
+    const { page } = session;
+    const loginRequired = () =>
+      new PublicError("登录已过期，请重新登录后再续签会话。", {
+        code: "LOGIN_REQUIRED",
+        status: 401,
+      });
+    const isLoginUrl = (raw) => {
+      try {
+        return new URL(raw).hostname === LOGIN_HOST;
+      } catch {
+        return false;
+      }
+    };
+
+    try {
+      if (forceRenewal) {
+        const previousExpiryMs = Date.parse(previousTokenExpiresAt || "");
+        const alreadyExpired =
+          Number.isFinite(previousExpiryMs) && previousExpiryMs <= Date.now();
+        if (!alreadyExpired) {
+          let onServiceOrigin = false;
+          try {
+            const current = new URL(page.url());
+            onServiceOrigin =
+              current.hostname === SERVICE_HOST && current.pathname.startsWith("/nwt/portal/");
+          } catch {
+            onServiceOrigin = false;
+          }
+          if (!onServiceOrigin) {
+            // 轻量认证页会初始化官方 localStorage 包装器，但不会执行业务查询。
+            await page.goto(SHOW_INDEX_URL, {
+              waitUntil: "domcontentloaded",
+              timeout: this.timeoutMs,
+            });
+          }
+          if (isLoginUrl(page.url())) throw loginRequired();
+          let state = await this.waitForSessionTokenState(page, 20_000);
+          if (!state?.accessToken) throw loginRequired();
+          if (state.expiresAtMs && state.expiresAtMs <= Date.now() + 1_000) {
+            state = await this.waitForTokenFingerprintChange(
+              page,
+              state.tokenFingerprint,
+              20_000,
+            );
+          }
+          if (isLoginUrl(page.url())) throw loginRequired();
+          const alreadyRenewed = Boolean(
+            previousTokenFingerprint && state.tokenFingerprint !== previousTokenFingerprint,
+          );
+          if (!alreadyRenewed) {
+            // 官方页面只在本地过期时间已到时续签；手动刷新前将其置为已到期。
+            await page.evaluate(() => {
+              window.localStorage.setItem(
+                "access_token_expire",
+                String(Date.now() - 1_000),
+              );
+            });
+          }
+        }
+      }
+
+      const services = await this.fetchOrderedServices(session);
+      return { services };
+    } catch (error) {
+      if (error instanceof PublicError) throw error;
+      if (isLoginUrl(page.url())) throw loginRequired();
+      throw upstreamError(
+        "续签会话或刷新已订业务失败，请稍后重试。",
+        "SESSION_RENEWAL_FAILED",
+        502,
+      );
+    }
+  }
+
   async fetchOrderedServices(session) {
     this.assertPage(session);
     const { page } = session;
@@ -707,6 +885,17 @@ export class BrowserDriver {
       for (let attempt = 1; attempt <= 2; attempt += 1) {
         // 先离开旧业务页，确保重试时不会把上一次残留的 DOM 当成新结果。
         await page.goto("about:blank", { waitUntil: "commit", timeout: 5_000 }).catch(() => {});
+        // 官方前端在令牌已到期时可能先收到一次 401，使用 refresh_token 续签并刷新页面。
+        // 提前监听后续成功响应，避免把这次 401 误判成用户已退出登录。
+        const successResponsePromise = page
+          .waitForResponse(
+            (response) =>
+              response.url().includes("/portal-bff/api/packageQuery/v1.0/index") &&
+              response.request().method() === "POST" &&
+              response.status() < 400,
+            { timeout: 20_000 },
+          )
+          .catch(() => null);
         const apiResponsePromise = page
           .waitForResponse(
             (response) =>
@@ -764,9 +953,23 @@ export class BrowserDriver {
           );
         }
 
-        const apiResponse = await apiResponsePromise;
+        let apiResponse = await apiResponsePromise;
         if (isLoginUrl(page.url())) throw loginRequired();
-        if (apiResponse?.status() === 401) throw loginRequired();
+        if (apiResponse?.status() === 401) {
+          // 给官方页面完成 OAuth2 续签并 reload 的时间；期间若跳到登录页则立即结束。
+          const refreshDeadline = Date.now() + 20_000;
+          let refreshedResponse = null;
+          while (Date.now() < refreshDeadline) {
+            if (isLoginUrl(page.url())) throw loginRequired();
+            refreshedResponse = await Promise.race([
+              successResponsePromise,
+              page.waitForTimeout(350).then(() => null),
+            ]);
+            if (refreshedResponse) break;
+          }
+          if (isLoginUrl(page.url()) || !refreshedResponse) throw loginRequired();
+          apiResponse = refreshedResponse;
+        }
         if (apiResponse && apiResponse.status() >= 400) {
           throw upstreamError(
             `中国移动已订业务接口暂时不可用（HTTP ${apiResponse.status()}），请稍后重新查询。`,

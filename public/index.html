@@ -41,33 +41,19 @@
 
         <button type="button" class="add-account-btn" id="addAccountBtn">
           <span class="plus" aria-hidden="true">+</span>
-          <span>添加独立账号</span>
+          <span>添加账号</span>
         </button>
 
         <div class="side-foot">
-          <div class="foot-line">
-            <span class="foot-dot" aria-hidden="true"></span>
-            <span>每个账号一条独立会话</span>
+          <div class="health-badge" id="healthBadge" role="status" title="正在检查后台服务">
+            <span class="health-dot" aria-hidden="true"></span>
+            <span id="healthText">正在检查后台</span>
           </div>
           <p>本机运行 · 仅绑定 127.0.0.1<br />除官方登录页外，不上传手机号、短信或 token</p>
         </div>
       </aside>
 
       <main class="main">
-        <header class="topbar">
-          <div class="topbar-copy">
-            <p class="eyebrow">ACCOUNT &amp; SESSION WORKBENCH</p>
-            <h1>已定业务查询台</h1>
-            <p class="topbar-sub">把每个号码放进自己的会话，登录状态互不相扰。</p>
-          </div>
-          <div class="top-actions">
-            <div class="health-badge" id="healthBadge" role="status" title="正在检查后台服务">
-              <span class="health-dot" aria-hidden="true"></span>
-              <span id="healthText">正在检查后台</span>
-            </div>
-          </div>
-        </header>
-
         <section class="boot-panel" id="bootPanel" aria-live="polite">
           <span class="spinner" id="bootSpinner" aria-hidden="true"></span>
           <p id="bootMessage">正在读取账号与会话…</p>
@@ -89,7 +75,7 @@
             <p class="eyebrow">START WITH ONE NUMBER</p>
             <h2>先放一个账号进来。</h2>
             <p>
-              每个账号都有自己的后台会话、Cookie 和 token。添加后，你只需要手动填写手机号、图形验证码和短信随机密码。
+              每个号码都有自己的后台会话、Cookie 和 token。输入手机号添加后，再填写图形验证码和短信随机密码。
             </p>
             <button type="button" class="btn btn-primary" id="emptyAddBtn">
               添加第一个账号
@@ -157,7 +143,7 @@
               <p class="eyebrow" id="readyEyebrow">ACCOUNT READY</p>
               <h2 id="readyTitle">为这个账号建立一条独立会话</h2>
               <p class="ready-desc" id="readyDesc">
-                点击下方按钮打开中国移动官方登录页。接下来只需手动填写手机号、图形验证码和短信随机密码。
+                点击下方按钮打开中国移动官方登录页。接下来填写或确认手机号，再填写图形验证码和短信随机密码。
               </p>
               <div class="ready-error" id="readyError" role="alert" hidden></div>
               <div class="ready-actions">
@@ -229,7 +215,7 @@
                   </div>
 
                   <div class="step-body" id="stepPhoneBody">
-                    <p class="step-desc">先填写北京移动手机号，再完成图片中的图形验证码。验证码只显示给你，由你手动输入。</p>
+                    <p class="step-desc">确认已带入的北京移动手机号，再完成图片中的图形验证码。验证码只显示给你，由你手动输入。</p>
 
                     <div class="field-grid">
                       <label class="field" for="phoneInput">
@@ -379,53 +365,35 @@
           </div>
 
           <section class="success-panel" id="successPanel" hidden>
-            <div class="success-head">
-              <div class="success-mark" aria-hidden="true">
+            <div class="success-compact">
+              <span class="success-mark" aria-hidden="true">
                 <svg viewBox="0 0 48 48">
                   <circle cx="24" cy="24" r="21" fill="none" stroke="currentColor" stroke-width="2" />
                   <path d="m14.5 24.5 6.2 6.2 12.8-13.1" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
                 </svg>
-              </div>
-              <div>
-                <p class="eyebrow">CONNECTED &amp; ISOLATED</p>
-                <h2>登录成功，这条会话已经独立收好。</h2>
-                <p>
-                  后台已从官方页面取得 token，并将该账号的浏览器会话加密保存。本机已订业务会在下方自动读取，并复用这条独立会话。
+              </span>
+              <div class="success-copy">
+                <h2>登录成功，会话已加密保存</h2>
+                <p class="success-meta">
+                  <span>登录时间 <b id="doneTime">—</b></span>
+                  <span>会话指纹 <b class="mono" id="doneFingerprint">—</b></span>
+                  <span>自动续签 <b>已开启</b></span>
                 </p>
               </div>
-            </div>
-
-            <div class="facts-grid">
-              <div class="fact">
-                <span>手机号</span>
-                <strong class="mono" id="donePhone">—</strong>
+              <div class="success-actions">
+                <button
+                  type="button"
+                  class="btn btn-small"
+                  id="renewSessionBtn"
+                  title="立即续签会话并刷新已订业务"
+                >
+                  <span class="refresh-glyph" aria-hidden="true">↻</span>
+                  <span id="renewSessionLabel">刷新</span>
+                </button>
+                <button type="button" class="btn btn-primary btn-small" id="reloginBtn">重新登录</button>
+                <button type="button" class="btn btn-small" id="logoutBtn">退出登录</button>
+                <button type="button" class="btn btn-small btn-quiet" id="removeAccountBtnDone">移除账号</button>
               </div>
-              <div class="fact">
-                <span>登录完成时间</span>
-                <strong id="doneTime">—</strong>
-              </div>
-              <div class="fact">
-                <span>会话指纹</span>
-                <strong class="mono" id="doneFingerprint">—</strong>
-              </div>
-              <div class="fact">
-                <span>落盘方式</span>
-                <strong>AES-256-GCM</strong>
-              </div>
-            </div>
-
-            <div class="success-boundary">
-              <svg viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M12 3 19 6v5.4c0 4.4-2.8 7.9-7 9.6-4.2-1.7-7-5.2-7-9.6V6z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
-                <path d="m8.7 12 2.2 2.2 4.4-4.7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-              </svg>
-              <p>这个 token 不会出现在界面、接口响应或日志中；界面只展示不可逆的短指纹。</p>
-            </div>
-
-            <div class="success-actions">
-              <button type="button" class="btn btn-primary" id="reloginBtn">重新登录</button>
-              <button type="button" class="btn" id="logoutBtn">退出登录</button>
-              <button type="button" class="btn btn-quiet push-right" id="removeAccountBtnDone">移除账号</button>
             </div>
           </section>
 
@@ -434,11 +402,11 @@
               <div class="services-head-copy">
                 <p class="eyebrow">ORDERED SERVICES · SAFE ACTIONS</p>
                 <h2 id="servicesTitle">本机已订业务</h2>
-                <p class="services-summary" id="servicesSummary">正在读取官方页面…</p>
+                <p class="services-summary" id="servicesSummary">正在读取业务快照…</p>
               </div>
               <button type="button" class="btn" id="refreshServicesBtn">
                 <span class="refresh-glyph" aria-hidden="true">↻</span>
-                <span id="refreshServicesLabel">重新查询</span>
+                <span id="refreshServicesLabel">查询已订业务</span>
               </button>
             </header>
 
@@ -446,13 +414,30 @@
               <span id="servicesNoticeText"></span>
             </div>
 
+            <div class="services-search-wrap" id="servicesSearchWrap" hidden>
+              <label class="services-search" for="servicesSearchInput">
+                <svg viewBox="0 0 20 20" aria-hidden="true">
+                  <circle cx="8.5" cy="8.5" r="5.2" fill="none" stroke="currentColor" stroke-width="1.6" />
+                  <path d="m12.5 12.5 4 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+                </svg>
+                <input
+                  id="servicesSearchInput"
+                  type="search"
+                  placeholder="搜索业务名称、资费、提供商、说明…"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+              </label>
+              <button type="button" class="btn btn-small" id="clearServicesSearchBtn" hidden>清除搜索</button>
+            </div>
+
             <div class="services-tabs" id="servicesTabs" role="tablist" aria-label="已订业务分类" hidden></div>
 
             <div class="services-state" id="servicesLoading" aria-live="polite" hidden>
               <span class="spinner" aria-hidden="true"></span>
               <div>
-                <strong>正在读取本机已订业务</strong>
-                <p>后台会复用这个账号的独立会话，打开官方“业务查询”页并读取三个栏目。通常需要几秒钟。</p>
+                <strong id="servicesLoadingTitle">正在读取业务快照</strong>
+                <p id="servicesLoadingText">正在读取这个账号在本机加密保存的快照，不会访问官方页面。</p>
               </div>
             </div>
 
@@ -468,13 +453,13 @@
             <div class="services-content" id="servicesContent" hidden></div>
 
             <div class="services-empty" id="servicesEmpty" hidden>
-              <strong>没有查到已订业务</strong>
-              <p>官方页面返回的三个栏目目前都是空的。</p>
+              <strong id="servicesEmptyTitle">没有查到已订业务</strong>
+              <p id="servicesEmptyText">官方页面返回的三个栏目目前都是空的。</p>
             </div>
 
             <footer class="services-foot">
               <span>数据来自中国移动官方“业务查询”页面，查询结果仅供参考，实际收费请以账单为准。</span>
-              <span>查询结果仅保留在当前页面内存中；退订由官方页面提交，最终结果以中国移动为准。</span>
+              <span>业务快照按账号加密保存，只有点击“查询/重新查询”才会更新；退订由官方页面提交。</span>
             </footer>
           </section>
         </section>
@@ -520,23 +505,30 @@
         <div class="modal-top">
           <div>
             <p class="eyebrow">NEW ACCOUNT</p>
-            <h2 id="addDialogTitle">添加一个独立账号</h2>
+            <h2 id="addDialogTitle">输入手机号添加账号</h2>
           </div>
           <button type="button" class="modal-close" id="addCancelBtn" aria-label="关闭">×</button>
         </div>
-        <p class="modal-desc">先给这个账号起一个好认的名字。保存后，它会拥有自己的后台浏览器会话。</p>
-        <label class="field" for="addLabel">
-          <span class="field-label">账号备注 <em>可选</em></span>
+        <p class="modal-desc">输入中国移动北京手机号，添加后会自动带入官方登录页。</p>
+        <label class="field" for="addPhone">
+          <span class="field-label">手机号码</span>
           <span class="input-wrap">
-            <input id="addLabel" type="text" maxlength="24" placeholder="例如：主号、家人、工作号" autocomplete="off" />
+            <input
+              id="addPhone"
+              type="tel"
+              inputmode="numeric"
+              maxlength="11"
+              placeholder="请输入 11 位手机号码"
+              autocomplete="tel"
+            />
           </span>
         </label>
-        <p class="field-tip">最多 24 个字符。不填写时会自动命名为“账号 N”。</p>
+        <p class="field-tip">账号列表只显示脱敏号码；完整号码仅用于本次官方登录，不会写入账号数据。</p>
         <div class="modal-error" id="addError" role="alert" hidden></div>
         <div class="modal-actions">
           <button type="button" class="btn" id="addCloseBtn">取消</button>
           <button type="submit" class="btn btn-primary" id="addSubmitBtn">
-            <span id="addSubmitLabel">添加并开始登录</span>
+            <span id="addSubmitLabel">添加并登录</span>
             <span class="btn-arrow" aria-hidden="true">→</span>
           </button>
         </div>
