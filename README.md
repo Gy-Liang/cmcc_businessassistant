@@ -1,5 +1,7 @@
 # 已定业务查询台
 
+代码仓库：<https://github.com/Gy-Liang/cmcc_businessassistant>
+
 中国移动北京已定业务便捷查询程序 · **多账号独立登录 + 已订业务只读查询**。
 
 程序在后台运行一个本地 Node.js 服务，并提供一个浏览器工作台。每个账号使用独立的 Chrome/Edge 浏览器上下文，Cookie、localStorage、IndexedDB 和 token 互不共享；登录时完整走中国移动官方页面，图形验证码显示给用户手动填写，用户再从手机短信中读取 6 位随机密码完成登录。
