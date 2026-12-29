@@ -2,9 +2,14 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import { chromium } from "playwright-core";
 import { PublicError } from "./errors.mjs";
-import { parseOrderedServicePayload } from "./ordered-services.mjs";
+import {
+  cleanServiceName,
+  findUnsubscribeCandidate,
+  parseOrderedServicePayload,
+} from "./ordered-services.mjs";
 
 export const TARGET_URL = "https://service.bj.10086.cn/m/packageQuery/index.action";
+export const SERVICE_PAGE_URL = "https://service.bj.10086.cn/nwt/portal/packageQuery";
 const TARGET_PATH = "/nwt/portal/packageQuery";
 const LOGIN_HOST = "login.10086.cn";
 const LOGIN_PATH = "/html/bj/touch.html";
@@ -636,49 +641,116 @@ export class BrowserDriver {
         return false;
       }
     };
+    const describePage = async (navigationResponse, navigationError) => {
+      let currentPage = "unknown";
+      let title = "";
+      try {
+        const current = new URL(page.url());
+        currentPage = `${current.origin}${current.pathname}`;
+      } catch {
+        currentPage = "unknown";
+      }
+      try {
+        title = String(await page.title()).slice(0, 80);
+      } catch {
+        title = "";
+      }
+      return {
+        currentPage,
+        title,
+        responseStatus: navigationResponse?.status?.() ?? null,
+        navigationError: navigationError
+          ? String(navigationError.message || navigationError).split("\n")[0].slice(0, 180)
+          : null,
+      };
+    };
 
     try {
-      const apiResponsePromise = page
-        .waitForResponse(
-          (response) =>
-            response.url().includes("/portal-bff/api/packageQuery/v1.0/index") &&
-            response.request().method() === "POST",
-          { timeout: 65_000 },
-        )
-        .catch(() => null);
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        // 先离开旧业务页，确保重试时不会把上一次残留的 DOM 当成新结果。
+        await page.goto("about:blank", { waitUntil: "commit", timeout: 5_000 }).catch(() => {});
+        const apiResponsePromise = page
+          .waitForResponse(
+            (response) =>
+              response.url().includes("/portal-bff/api/packageQuery/v1.0/index") &&
+              response.request().method() === "POST",
+            { timeout: 50_000 },
+          )
+          .catch(() => null);
 
-      await page.goto(TARGET_URL, { waitUntil: "commit", timeout: 70_000 });
-      await page.waitForURL((url) => isTargetUrl(url) || url.hostname === LOGIN_HOST, {
-        waitUntil: "commit",
-        timeout: 70_000,
-      });
-      if (isLoginUrl(page.url())) throw loginRequired();
+        let navigationResponse = null;
+        let navigationError = null;
+        try {
+          // 查询阶段直接打开业务页。入口 /m/packageQuery/index.action 偶发返回 HTTP 400 且不跳转；
+          // 登录阶段仍按用户提供的入口地址进入。
+          navigationResponse = await page.goto(SERVICE_PAGE_URL, {
+            waitUntil: "commit",
+            timeout: 30_000,
+          });
+        } catch (error) {
+          navigationError = error;
+        }
 
-      const apiResponse = await apiResponsePromise;
-      if (isLoginUrl(page.url())) throw loginRequired();
-      if (apiResponse?.status() === 401) throw loginRequired();
-      if (apiResponse && apiResponse.status() >= 400) {
-        throw upstreamError(
-          `中国移动已订业务接口暂时不可用（HTTP ${apiResponse.status()}），请稍后重新查询。`,
-          "ORDERED_SERVICES_HTTP_ERROR",
-          502,
-        );
-      }
-      if (!apiResponse) {
-        // 没有捕获到响应时，只有在页面确实出现三块列表时才继续，避免把加载中的空白页当成“0 项业务”。
-        const sectionCount = await page
-          .locator(".p-seek-li-three > li")
-          .count()
-          .catch(() => 0);
-        if (sectionCount < 3) {
-          if (isLoginUrl(page.url())) throw loginRequired();
+        // 不用 waitForURL：偶发情况下页面已经到达目标地址，等待器仍可能不返回。
+        // 直接轮询 page.url()，并由外层再自动重试一次，避免一次波动就让用户看到失败。
+        let destination = "timeout";
+        const deadline = Date.now() + 22_000;
+        while (Date.now() < deadline) {
+          const currentUrl = page.url();
+          if (isLoginUrl(currentUrl)) {
+            destination = "login";
+            break;
+          }
+          try {
+            if (isTargetUrl(new URL(currentUrl))) {
+              destination = "target";
+              break;
+            }
+          } catch {
+            // URL 尚在切换，稍后再检查。
+          }
+          await page.waitForTimeout(200).catch(() => {});
+        }
+        if (destination === "login") throw loginRequired();
+        if (destination !== "target") {
+          const pageState = await describePage(navigationResponse, navigationError);
+          this.logger.log("warn", "打开官方业务查询页超时", { attempt, ...pageState });
+          if (attempt < 2) {
+            await page.waitForTimeout(900).catch(() => {});
+            continue;
+          }
           throw upstreamError(
-            "已订业务页面加载超时，请稍后重新查询。",
+            "访问中国移动业务查询页超时，已自动重试仍未成功，请稍后点击“重新查询”。",
+            "ORDERED_SERVICES_NAVIGATION_FAILED",
+            502,
+          );
+        }
+
+        const apiResponse = await apiResponsePromise;
+        if (isLoginUrl(page.url())) throw loginRequired();
+        if (apiResponse?.status() === 401) throw loginRequired();
+        if (apiResponse && apiResponse.status() >= 400) {
+          throw upstreamError(
+            `中国移动已订业务接口暂时不可用（HTTP ${apiResponse.status()}），请稍后重新查询。`,
+            "ORDERED_SERVICES_HTTP_ERROR",
+            502,
+          );
+        }
+        if (!apiResponse) {
+          // 不把上一页或加载中的空白 DOM 当成“0 项业务”；没有本次查询接口响应就重试或明确报超时。
+          if (isLoginUrl(page.url())) throw loginRequired();
+          const pageState = await describePage(navigationResponse, navigationError);
+          this.logger.log("warn", "官方业务页未返回查询接口", { attempt, ...pageState });
+          if (attempt < 2) {
+            await page.waitForTimeout(900).catch(() => {});
+            continue;
+          }
+          throw upstreamError(
+            "已订业务页面加载超时，已自动重试仍未成功，请稍后点击“重新查询”。",
             "ORDERED_SERVICES_TIMEOUT",
             502,
           );
         }
-      }
 
       try {
         await page.waitForFunction(
@@ -747,6 +819,12 @@ export class BrowserDriver {
           502,
         );
       }
+      }
+      throw upstreamError(
+        "读取已订业务页面失败，请稍后重新查询。",
+        "ORDERED_SERVICES_FAILED",
+        502,
+      );
     } catch (error) {
       if (error instanceof PublicError) throw error;
       this.logger.log("error", "读取已订业务页面失败", {
@@ -757,6 +835,221 @@ export class BrowserDriver {
         "读取已订业务页面失败，请稍后重新查询。",
         "ORDERED_SERVICES_FAILED",
         502,
+      );
+    }
+  }
+
+  /**
+   * 退订只能通过官方页面自己的“退订 -> 确认”流程发出，确保请求体、加密和动态请求头与人工操作一致。
+   * 本方法不会自动重试最终确认；结果不明确时要求用户重新查询，避免重复退订。
+   */
+  async unsubscribeOrderedService(session, rawTarget) {
+    this.assertPage(session);
+    const { page } = session;
+    const loginRequired = () =>
+      new PublicError("登录已过期，请重新登录后再办理退订。", {
+        code: "LOGIN_REQUIRED",
+        status: 401,
+      });
+    const isLoginUrl = (raw) => {
+      try {
+        return new URL(raw).hostname === LOGIN_HOST;
+      } catch {
+        return false;
+      }
+    };
+    const compareName = (value) => cleanServiceName(value).replace(/\s+/g, "");
+    let confirmAttempted = false;
+
+    try {
+      // 强制重新读取官方业务页，避免按过期列表操作。
+      const services = await this.fetchOrderedServices(session);
+      const candidate = findUnsubscribeCandidate(services, rawTarget);
+      if (candidate.status === "missing-category") {
+        throw new PublicError("当前官方页面没有增值业务栏目，已取消退订。请重新查询。", {
+          code: "UNSUBSCRIBE_TARGET_NOT_FOUND",
+          status: 409,
+        });
+      }
+      if (candidate.status === "not-found") {
+        throw new PublicError(
+          "没有找到这项可退订业务，官方列表可能已经变化。请点击“重新查询”核对后再操作。",
+          { code: "UNSUBSCRIBE_TARGET_NOT_FOUND", status: 409 },
+        );
+      }
+      if (candidate.status === "ambiguous") {
+        throw new PublicError(
+          "找到了多项名称、资费和生效日期都相同的业务，无法安全确认退订目标，已取消。",
+          { code: "UNSUBSCRIBE_TARGET_AMBIGUOUS", status: 409 },
+        );
+      }
+
+      const { target, item } = candidate;
+      const current = new URL(page.url());
+      if (isLoginUrl(current.href)) throw loginRequired();
+      if (!isTargetUrl(current)) {
+        throw new PublicError("官方业务查询页状态已变化，已取消退订。请重新查询后再试。", {
+          code: "UNSUBSCRIBE_TARGET_MISMATCH",
+          status: 409,
+        });
+      }
+
+      // 官方默认只展示“基础功能”，需要切到“增值业务”页签后其退订按钮才可点击。
+      const addonTab = page.locator(".p-seek-title-ul li").nth(2);
+      await addonTab.click({ timeout: 5_000 });
+      await page
+        .waitForFunction(
+          () => {
+            const section = document.querySelectorAll(".p-seek-li-three > li")[2];
+            return Boolean(section && getComputedStyle(section).display !== "none");
+          },
+          null,
+          { timeout: 5_000 },
+        )
+        .catch(() => {
+          throw new PublicError("官方页面没有切换到增值业务，已取消退订。请重新查询。", {
+            code: "UNSUBSCRIBE_UI_CHANGED",
+            status: 502,
+          });
+        });
+
+      const addonSection = page.locator(".p-seek-li-three > li").nth(2);
+      const row = addonSection.locator(".p-seek-jcgn-li").nth(item.index - 1);
+      const rowInfo = await row
+        .evaluate((element) => {
+          const nameNode = element.querySelector(".p-seek-jcgn-name");
+          if (!nameNode) return null;
+          const copy = nameNode.cloneNode(true);
+          copy.querySelectorAll("a.btn").forEach((button) => button.remove());
+          return {
+            name: copy.textContent || "",
+            hasButton: Boolean(nameNode.querySelector("a.btn")),
+          };
+        })
+        .catch(() => null);
+      if (
+        !rowInfo ||
+        !rowInfo.hasButton ||
+        compareName(rowInfo.name) !== compareName(target.name)
+      ) {
+        throw new PublicError(
+          "官方页面中的目标业务与列表不一致，已取消退订，未发送退订请求。请重新查询。",
+          { code: "UNSUBSCRIBE_TARGET_MISMATCH", status: 409 },
+        );
+      }
+
+      const rowButton = row.locator(".p-seek-jcgn-name a.btn");
+      if ((await rowButton.count()) !== 1) {
+        throw new PublicError("官方页面没有提供这项业务的退订按钮，已取消。", {
+          code: "UNSUBSCRIBE_NOT_ALLOWED",
+          status: 409,
+        });
+      }
+      await rowButton.click({ timeout: 8_000 });
+
+      const modal = page.locator("#tdBefore");
+      try {
+        await modal.waitFor({ state: "visible", timeout: 6_000 });
+      } catch {
+        throw new PublicError(
+          "官方退订确认框没有正常出现，已取消，未发送退订请求。",
+          { code: "UNSUBSCRIBE_UI_CHANGED", status: 502 },
+        );
+      }
+
+      const modalTitle = String(
+        await modal.locator(".p-seek-Cancel-title").textContent().catch(() => ""),
+      ).trim();
+      const modalName = compareName(modalTitle);
+      const expectedName = compareName(target.name);
+      const nameMatches =
+        modalName === expectedName ||
+        (expectedName && modalName.startsWith(`${expectedName}[`));
+      if (!nameMatches) {
+        await modal.locator(".p-cancel-no").click().catch(() => {});
+        throw new PublicError(
+          "官方退订确认框中的业务与所选业务不一致，已取消，未发送退订请求。",
+          { code: "UNSUBSCRIBE_TARGET_MISMATCH", status: 409 },
+        );
+      }
+      const confirmButton = modal.locator(".p-cancel-yes");
+      if ((await confirmButton.count()) !== 1) {
+        await modal.locator(".p-cancel-no").click().catch(() => {});
+        throw new PublicError("官方退订确认框缺少确认按钮，已取消。", {
+          code: "UNSUBSCRIBE_UI_CHANGED",
+          status: 502,
+        });
+      }
+
+      const dialogStart = session.dialogMessages.length;
+      const apiResponsePromise = page
+        .waitForResponse(
+          (response) =>
+            response.url().includes("/portal-bff/api/packageQuery/v1.0/unsubscribe") &&
+            response.request().method() === "POST",
+          { timeout: 30_000 },
+        )
+        .catch(() => null);
+
+      // 关键操作只点击一次。若结果不明，由上层提示用户重新查询，绝不自动重试这一步。
+      confirmAttempted = true;
+      await confirmButton.click({ timeout: 8_000 });
+
+      let dialogMessage = null;
+      const deadline = Date.now() + 35_000;
+      while (Date.now() < deadline) {
+        if (session.dialogMessages.length > dialogStart) {
+          dialogMessage = session.dialogMessages.at(-1);
+          break;
+        }
+        await page.waitForTimeout(150).catch(() => {});
+      }
+      const apiResponse = await apiResponsePromise;
+      if (isLoginUrl(page.url())) throw loginRequired();
+      if (apiResponse?.status() === 401) throw loginRequired();
+
+      if (dialogMessage && dialogMessage.includes("退订成功")) {
+        let refreshed = null;
+        let refreshError = null;
+        try {
+          refreshed = await this.fetchOrderedServices(session);
+        } catch (error) {
+          refreshError = String(error.message || "").slice(0, 200);
+          this.logger.log("warn", "退订成功但刷新已订业务失败", {
+            message: refreshError.split("\n")[0],
+          });
+        }
+        return { ok: true, message: dialogMessage, services: refreshed, refreshError };
+      }
+      if (dialogMessage) return { ok: false, message: dialogMessage };
+      if (apiResponse && apiResponse.status() >= 400) {
+        return {
+          ok: false,
+          message: `中国移动退订接口返回 HTTP ${apiResponse.status()}，请点击“重新查询”核对业务状态。`,
+        };
+      }
+      return {
+        ok: false,
+        resultUnknown: true,
+        message:
+          "退订请求已提交，但官方页面没有返回明确结果。请点击“重新查询”确认该业务当前状态，不要直接重复退订。",
+      };
+    } catch (error) {
+      if (error instanceof PublicError) throw error;
+      this.logger.log("error", "执行退订时出现异常", {
+        message: String(error.message || "").split("\n")[0].slice(0, 200),
+        confirmAttempted,
+      });
+      if (isLoginUrl(page.url())) throw loginRequired();
+      if (confirmAttempted) {
+        throw new PublicError(
+          "退订确认已经点击，但没有确认到最终结果。请点击“重新查询”核对业务状态，不要直接重复退订。",
+          { code: "UNSUBSCRIBE_RESULT_UNKNOWN", status: 504 },
+        );
+      }
+      throw new PublicError(
+        "执行官方退订失败，未发送退订请求。请重新查询后再试。",
+        { code: "UNSUBSCRIBE_FAILED", status: 502 },
       );
     }
   }

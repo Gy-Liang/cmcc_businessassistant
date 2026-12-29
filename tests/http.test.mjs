@@ -138,6 +138,31 @@ test("HTTP 登录闭环可用，响应从不泄露 token 或完整手机号", as
     assert.equal(services.text.includes("access_token"), false);
     assert.equal(services.text.includes("13800000001"), false);
 
+    const unsubscribe = await jsonRequest(
+      app.base,
+      `/api/accounts/${id}/ordered-services/unsubscribe`,
+      {
+        method: "POST",
+        body: {
+          name: "示例增值业务",
+          fee: "￥5元/月",
+          effectiveDate: "2025-04-01",
+          effectiveText: null,
+        },
+      },
+    );
+    assert.equal(unsubscribe.response.status, 200);
+    assert.equal(unsubscribe.json.account.status, "logged_in");
+    assert.equal(unsubscribe.json.unsubscribe.status, "success");
+    assert.equal(unsubscribe.json.services.totalCount, 3);
+    assert.equal(
+      unsubscribe.json.services.categories.find((category) => category.key === "addon").count,
+      0,
+    );
+    assert.equal(unsubscribe.text.includes("fake-token-"), false);
+    assert.equal(unsubscribe.text.includes("access_token"), false);
+    assert.equal(unsubscribe.text.includes("13800000001"), false);
+
     const logout = await jsonRequest(app.base, `/api/accounts/${id}/logout`, {
       method: "POST",
       body: {},

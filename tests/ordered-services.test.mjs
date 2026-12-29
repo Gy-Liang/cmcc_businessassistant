@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   cleanServiceName,
+  findUnsubscribeCandidate,
+  normalizeUnsubscribeTarget,
   normalizeServiceDate,
   parseOrderedServicePayload,
 } from "../src/ordered-services.mjs";
@@ -112,4 +114,116 @@ test("栏目缺失或顺序异常时拒绝猜测，空栏目仍正常返回 0 �
   });
   assert.equal(empty.totalCount, 0);
   assert.ok(empty.categories.every((category) => category.count === 0));
+});
+
+test("退订目标按名称、资费和生效日期联合匹配，只允许有退订按钮的增值业务", () => {
+  const services = parseOrderedServicePayload({
+    sections: [
+      { label: "基础功能", items: [] },
+      { label: "套餐", items: [] },
+      {
+        label: "增值业务",
+        items: [
+          {
+            name: "1.北京移动Plus会员纯享年包",
+            left: "生效时间：2026.09.07",
+            right: "资费：￥188元/年",
+            canUnsubscribe: true,
+          },
+          {
+            name: "2.同名不同资费业务",
+            left: "生效时间：2026.09.07",
+            right: "资费：￥9元/月",
+            canUnsubscribe: true,
+          },
+          {
+            name: "3.同名不同资费业务",
+            left: "生效时间：2026.09.07",
+            right: "资费：￥19元/月",
+            canUnsubscribe: true,
+          },
+          {
+            name: "4.同价同日期重复业务",
+            left: "生效时间：2026.09.07",
+            right: "资费：￥5元/月",
+            canUnsubscribe: true,
+          },
+          {
+            name: "5.同价同日期重复业务",
+            left: "生效时间：2026.09.07",
+            right: "资费：￥5元/月",
+            canUnsubscribe: true,
+          },
+          {
+            name: "6.没有退订按钮",
+            left: "生效时间：2026.09.07",
+            right: "资费：￥5元/月",
+            canUnsubscribe: false,
+          },
+        ],
+      },
+    ],
+  });
+
+  assert.deepEqual(
+    normalizeUnsubscribeTarget({
+      name: " 1.北京移动Plus会员纯享年包 ",
+      fee: " ￥188元/年 ",
+      effectiveDate: "2026-09-07",
+      effectiveText: "2026年09月07日",
+    }),
+    {
+      name: "北京移动Plus会员纯享年包",
+      fee: "￥188元/年",
+      effectiveDate: "2026-09-07",
+      effectiveText: null,
+    },
+  );
+
+  const matched = findUnsubscribeCandidate(services, {
+    name: "北京移动Plus会员纯享年包",
+    fee: "￥188元/年",
+    effectiveDate: "2026-09-07",
+  });
+  assert.equal(matched.status, "ok");
+  assert.equal(matched.item.index, 1);
+  assert.equal(matched.item.canUnsubscribe, true);
+
+  const byFee = findUnsubscribeCandidate(services, {
+    name: "同名不同资费业务",
+    fee: "￥19元/月",
+    effectiveDate: "2026-09-07",
+  });
+  assert.equal(byFee.status, "ok");
+  assert.equal(byFee.item.index, 3);
+
+  const wrongFee = findUnsubscribeCandidate(services, {
+    name: "同名不同资费业务",
+    fee: "￥29元/月",
+    effectiveDate: "2026-09-07",
+  });
+  assert.equal(wrongFee.status, "not-found");
+
+  const ambiguous = findUnsubscribeCandidate(services, {
+    name: "同价同日期重复业务",
+    fee: "￥5元/月",
+    effectiveDate: "2026-09-07",
+  });
+  assert.equal(ambiguous.status, "ambiguous");
+  assert.equal(ambiguous.count, 2);
+
+  const noButton = findUnsubscribeCandidate(services, {
+    name: "没有退订按钮",
+    fee: "￥5元/月",
+    effectiveDate: "2026-09-07",
+  });
+  assert.equal(noButton.status, "not-found");
+
+  // 基础功能/套餐即使名称对得上，也不进入退订匹配集合。
+  const nonAddon = findUnsubscribeCandidate(services, {
+    name: "套餐",
+    fee: null,
+    effectiveDate: null,
+  });
+  assert.equal(nonAddon.status, "not-found");
 });

@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { PublicError } from "./errors.mjs";
+import { normalizeUnsubscribeTarget } from "./ordered-services.mjs";
 import {
   maskPhone,
   normalizeLabel,
@@ -422,6 +423,92 @@ export class AccountService {
         categories: services.categories.map((category) => `${category.key}:${category.count}`),
       });
       return { account: this.getPublic(account), services };
+    });
+  }
+
+  async unsubscribeOrderedService(id, rawTarget) {
+    return this.withLock(id, async () => {
+      const account = this.requireAccount(id);
+      if (account.status !== "logged_in" || !account.sessionSnapshot) {
+        throw new PublicError("登录已过期，请重新登录后再办理退订。", {
+          code: "LOGIN_REQUIRED",
+          status: 401,
+        });
+      }
+
+      let target;
+      try {
+        target = normalizeUnsubscribeTarget(rawTarget);
+      } catch (error) {
+        throw new PublicError(error.message || "退订目标信息不完整。", {
+          code: "INVALID_UNSUBSCRIBE_TARGET",
+          status: 400,
+        });
+      }
+
+      let session = this.sessions.get(id);
+      let result;
+      try {
+        if (!session) {
+          session = await this.driver.restoreSession({ storageState: account.sessionSnapshot });
+          this.sessions.set(id, session);
+        }
+        result = await this.driver.unsubscribeOrderedService(session, target);
+      } catch (error) {
+        if (error instanceof PublicError && error.code === "LOGIN_REQUIRED") {
+          await this.closeActiveSession(id);
+          account.sessionSnapshot = null;
+          account.tokenFingerprint = null;
+          account.status = "logged_out";
+          account.error = "登录已过期，请重新登录。";
+          account.loggedInAt = null;
+          account.loggedOutAt = nowIso();
+          account.smsSentAt = null;
+          account.captchaImage = null;
+          account.updatedAt = nowIso();
+          await this.persist();
+          this.logger.log("warn", "登录已过期，办理退订前需要重新登录", { accountId: id });
+        } else {
+          this.logger.log("warn", "已订业务退订失败", {
+            accountId: id,
+            code: error instanceof PublicError ? error.code : "UNEXPECTED_ERROR",
+          });
+        }
+        throw error;
+      }
+
+      if (!result.ok) {
+        if (result.resultUnknown) {
+          this.logger.log("warn", "已订业务退订结果不明确", { accountId: id });
+          throw new PublicError(
+            result.message ||
+              "退订结果不明确，请重新查询该业务当前状态，不要直接重复退订。",
+            { code: "UNSUBSCRIBE_RESULT_UNKNOWN", status: 504 },
+          );
+        }
+        this.logger.log("warn", "已订业务退订未成功", { accountId: id });
+        throw new PublicError(
+          shortMessage(result.message, "官方没有确认退订成功，请重新查询后再试。"),
+          { code: "UNSUBSCRIBE_REJECTED", status: 400 },
+        );
+      }
+
+      account.updatedAt = nowIso();
+      await this.persist();
+      this.logger.log("info", "已订业务退订成功", {
+        accountId: id,
+        phone: account.phoneMasked,
+        refreshed: Boolean(result.services),
+      });
+      return {
+        account: this.getPublic(account),
+        services: result.services || null,
+        unsubscribe: {
+          name: target.name,
+          status: "success",
+          message: shortMessage(result.message, "退订成功"),
+        },
+      };
     });
   }
 

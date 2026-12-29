@@ -955,6 +955,19 @@ input:focus-visible {
   box-shadow: none;
 }
 
+.btn-danger {
+  border-color: var(--red-deep);
+  background: var(--red-deep);
+  color: #fff8f2;
+  box-shadow: 0 6px 16px rgba(169, 37, 29, 0.18);
+}
+
+.btn-danger:hover:not(:disabled) {
+  border-color: #861b15;
+  background: #861b15;
+  box-shadow: 0 8px 20px rgba(134, 27, 21, 0.24);
+}
+
 .btn-arrow {
   font-family: var(--mono);
   font-size: 16px;
@@ -1868,6 +1881,60 @@ input:focus-visible {
   scrollbar-width: thin;
 }
 
+.services-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 12px 0 0;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface-soft);
+  color: var(--ink-soft);
+  font-size: 11.5px;
+  line-height: 1.7;
+}
+
+.services-notice::before {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  margin-top: 6px;
+  border-radius: 50%;
+  background: var(--muted-light);
+  content: "";
+}
+
+.services-notice.is-success {
+  border-color: #c6ded3;
+  background: var(--green-soft);
+  color: var(--green-deep);
+}
+
+.services-notice.is-success::before {
+  background: var(--green);
+}
+
+.services-notice.is-error {
+  border-color: #e9beb8;
+  background: var(--red-soft);
+  color: #7f2a23;
+}
+
+.services-notice.is-error::before {
+  background: var(--red);
+}
+
+.services-notice.is-pending {
+  border-color: #e6cda9;
+  background: var(--amber-soft);
+  color: #84530f;
+}
+
+.services-notice.is-pending::before {
+  background: #c48028;
+}
+
 .service-tab {
   display: inline-flex;
   align-items: center;
@@ -2039,6 +2106,38 @@ input:focus-visible {
   flex: 1;
 }
 
+.service-unsubscribe-btn {
+  flex: none;
+  align-self: flex-start;
+  margin-left: auto;
+  padding: 4px 10px;
+  border: 1px solid #e6c5bf;
+  border-radius: 7px;
+  background: #fff8f5;
+  color: var(--red-deep);
+  cursor: pointer;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.5;
+  transition: background 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+
+.service-unsubscribe-btn:hover:not(:disabled) {
+  border-color: var(--red);
+  background: var(--red);
+  color: #fff8f1;
+}
+
+.service-unsubscribe-btn:focus-visible {
+  outline: 2px solid rgba(217, 58, 47, 0.55);
+  outline-offset: 2px;
+}
+
+.service-unsubscribe-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
 .service-name {
   color: var(--ink);
   font-size: 13px;
@@ -2150,6 +2249,61 @@ input:focus-visible {
   border: 1px solid var(--line);
   border-radius: 19px;
   background: var(--surface);
+}
+
+.modal-card-danger .eyebrow {
+  color: var(--red-deep);
+}
+
+.unsubscribe-target {
+  margin-top: 17px;
+  padding: 14px 15px;
+  border: 1px solid #ecc8c1;
+  border-radius: 12px;
+  background: var(--red-soft);
+}
+
+.unsubscribe-target-label {
+  display: block;
+  margin-bottom: 3px;
+  color: #99544c;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.unsubscribe-target > strong {
+  display: block;
+  color: #4f1f1a;
+  font-family: var(--serif);
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.55;
+  word-break: break-word;
+}
+
+.unsubscribe-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 22px;
+  margin-top: 9px;
+}
+
+.unsubscribe-meta div {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.unsubscribe-meta span {
+  color: #99544c;
+  font-size: 10px;
+}
+
+.unsubscribe-meta b {
+  color: #612a24;
+  font-size: 11.5px;
+  font-weight: 700;
 }
 
 .modal-top {

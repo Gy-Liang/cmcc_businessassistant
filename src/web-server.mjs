@@ -198,6 +198,17 @@ export function createWebServer({ service, driver, publicDir, logger = console }
           return;
         }
 
+        if (
+          tail.length === 2 &&
+          tail[0] === "ordered-services" &&
+          tail[1] === "unsubscribe"
+        ) {
+          if (method !== "POST") throw methodNotAllowed();
+          const body = await readJsonBody(req);
+          sendJson(res, 200, await service.unsubscribeOrderedService(accountId, body));
+          return;
+        }
+
         if (tail.length === 2 && tail[0] === "login" && tail[1] === "start") {
           if (method !== "POST") throw methodNotAllowed();
           await readJsonBody(req);

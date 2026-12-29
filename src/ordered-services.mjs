@@ -86,3 +86,42 @@ export function parseOrderedServicePayload(payload) {
     categories,
   };
 }
+
+export function normalizeUnsubscribeTarget(raw) {
+  const name = cleanServiceName(raw?.name);
+  if (!name) throw new Error("缺少要退订的业务名称。");
+  const effectiveDate = raw?.effectiveDate
+    ? String(raw.effectiveDate).trim() || null
+    : null;
+  return {
+    name,
+    fee: raw?.fee ? String(raw.fee).trim() || null : null,
+    effectiveDate,
+    effectiveText: effectiveDate
+      ? null
+      : raw?.effectiveText
+        ? String(raw.effectiveText).trim() || null
+        : null,
+  };
+}
+
+function isSameUnsubscribeTarget(item, target) {
+  if (!item.canUnsubscribe || item.name !== target.name) return false;
+  if ((item.fee || null) !== (target.fee || null)) return false;
+  if (target.effectiveDate) return item.effectiveDate === target.effectiveDate;
+  return item.effectiveDate === null && (item.effectiveText || null) === (target.effectiveText || null);
+}
+
+/**
+ * 只允许匹配官方页面上确实显示“退订”按钮的增值业务。
+ * 使用名称、资费与生效日期联合匹配，避免官方列表顺序变动导致退错业务。
+ */
+export function findUnsubscribeCandidate(services, rawTarget) {
+  const target = normalizeUnsubscribeTarget(rawTarget);
+  const addon = services?.categories?.find((category) => category.name === "增值业务");
+  if (!addon) return { status: "missing-category", target };
+  const matches = addon.items.filter((item) => isSameUnsubscribeTarget(item, target));
+  if (matches.length === 0) return { status: "not-found", target };
+  if (matches.length > 1) return { status: "ambiguous", target, count: matches.length };
+  return { status: "ok", target, item: matches[0] };
+}

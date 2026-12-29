@@ -24,6 +24,9 @@ const state = {
   booted: false,
   services: new Map(),
   servicesCategory: "all",
+  pendingUnsubscribe: null,
+  servicesAction: null,
+  unsubscribeBlocked: false,
 };
 
 const dom = {
@@ -102,6 +105,16 @@ const dom = {
   retryServicesBtn: $("retryServicesBtn"),
   servicesContent: $("servicesContent"),
   servicesEmpty: $("servicesEmpty"),
+  servicesNotice: $("servicesNotice"),
+  servicesNoticeText: $("servicesNoticeText"),
+  unsubscribeDialog: $("unsubscribeDialog"),
+  unsubscribeTargetName: $("unsubscribeTargetName"),
+  unsubscribeTargetFee: $("unsubscribeTargetFee"),
+  unsubscribeTargetEffective: $("unsubscribeTargetEffective"),
+  unsubscribeDialogError: $("unsubscribeDialogError"),
+  unsubscribeCancelBtn: $("unsubscribeCancelBtn"),
+  unsubscribeCloseBtn: $("unsubscribeCloseBtn"),
+  unsubscribeConfirmBtn: $("unsubscribeConfirmBtn"),
   addDialog: $("addDialog"),
   addForm: $("addForm"),
   addLabel: $("addLabel"),
@@ -396,6 +409,7 @@ function buildServiceTab(key, label, count, active) {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "service-tab";
+  button.disabled = Boolean(state.busy);
   button.setAttribute("role", "tab");
   button.setAttribute("aria-selected", active ? "true" : "false");
   button.dataset.category = key;
@@ -456,8 +470,130 @@ function buildServiceItem(item) {
   }
 
   body.append(name, meta);
-  article.append(number, body);
+  if (item.canUnsubscribe) {
+    const action = document.createElement("button");
+    action.type = "button";
+    action.className = "service-unsubscribe-btn";
+    action.textContent = "退订";
+    action.setAttribute("aria-label", `退订 ${item.name}`);
+    action.disabled = Boolean(state.busy) || state.unsubscribeBlocked;
+    action.title = state.unsubscribeBlocked
+      ? "上次退订结果不明确，请先点击“重新查询”核对业务状态"
+      : state.busy
+        ? "当前有操作正在进行"
+        : "按官方页面流程退订，提交前会再次确认";
+    action.addEventListener("click", () => openUnsubscribeDialog(item));
+    article.append(number, body, action);
+  } else {
+    article.append(number, body);
+  }
   return article;
+}
+
+function openUnsubscribeDialog(item) {
+  if (state.busy || state.unsubscribeBlocked) return;
+  const account = selectedAccount();
+  if (!account || account.status !== "logged_in") return;
+  state.pendingUnsubscribe = { accountId: account.id, item };
+  dom.unsubscribeTargetName.textContent = item.name;
+  dom.unsubscribeTargetFee.textContent = item.fee || "—";
+  dom.unsubscribeTargetEffective.textContent =
+    item.effectiveDate || item.effectiveText || "—";
+  dom.unsubscribeDialogError.hidden = true;
+  dom.unsubscribeDialogError.textContent = "";
+  dom.unsubscribeDialog.showModal();
+  window.setTimeout(() => dom.unsubscribeCancelBtn.focus(), 30);
+}
+
+function closeUnsubscribeDialog() {
+  if (dom.unsubscribeDialog.open) dom.unsubscribeDialog.close();
+  state.pendingUnsubscribe = null;
+}
+
+async function confirmUnsubscribe() {
+  if (state.busy) return;
+  const pending = state.pendingUnsubscribe;
+  const account = selectedAccount();
+  if (
+    !pending ||
+    !account ||
+    account.id !== pending.accountId ||
+    account.status !== "logged_in"
+  ) {
+    closeUnsubscribeDialog();
+    return;
+  }
+
+  const accountId = account.id;
+  const item = pending.item;
+  state.pendingUnsubscribe = null;
+  if (dom.unsubscribeDialog.open) dom.unsubscribeDialog.close();
+  state.unsubscribeBlocked = false;
+  state.servicesAction = {
+    tone: "pending",
+    text: `正在通过官方页面提交“${item.name}”的退订请求，请稍候…`,
+  };
+  setBusy("unsubscribe", accountId);
+  renderServices();
+
+  let reloadNeeded = false;
+  try {
+    const result = await api(`/api/accounts/${accountId}/ordered-services/unsubscribe`, {
+      method: "POST",
+      body: {
+        name: item.name,
+        fee: item.fee ?? null,
+        effectiveDate: item.effectiveDate ?? null,
+        effectiveText: item.effectiveText ?? null,
+      },
+    });
+    if (state.selectedId === accountId) {
+      replaceAccount(result.account);
+      state.unsubscribeBlocked = false;
+      if (result.services) {
+        state.services.set(accountId, {
+          status: "ready",
+          data: result.services,
+          error: null,
+        });
+      } else {
+        state.services.delete(accountId);
+        reloadNeeded = true;
+      }
+      state.servicesAction = {
+        tone: "success",
+        text: `官方已处理退订：${item.name}。${
+          result.services ? "列表已刷新。" : "正在刷新列表…"
+        }`,
+      };
+      showToast(
+        result.services ? `已退订：${item.name}` : "官方已处理退订，正在刷新列表…",
+        "success",
+      );
+    }
+  } catch (error) {
+    if (state.selectedId === accountId) {
+      if (error.code === "LOGIN_REQUIRED") {
+        state.services.delete(accountId);
+        state.servicesAction = null;
+        state.unsubscribeBlocked = false;
+        await syncAccountsFromServer();
+        showToast(error.message || "登录已过期，请重新登录。", "error");
+      } else {
+        state.servicesAction = { tone: "error", text: error.message };
+        if (error.code === "UNSUBSCRIBE_RESULT_UNKNOWN") state.unsubscribeBlocked = true;
+        showToast(error.message, "error");
+      }
+    }
+  } finally {
+    setBusy(null);
+    if (state.selectedId === accountId) {
+      render();
+      if (reloadNeeded && selectedAccount()?.status === "logged_in") {
+        await loadServices({ force: true, preserveNotice: true });
+      }
+    }
+  }
 }
 
 function renderServices() {
@@ -468,6 +604,13 @@ function renderServices() {
     state.busy?.action !== "start";
   dom.servicesPanel.hidden = !visible;
   if (!visible) return;
+
+  const notice = state.servicesAction;
+  dom.servicesNotice.hidden = !notice;
+  if (notice) {
+    dom.servicesNotice.className = `services-notice is-${notice.tone || "info"}`;
+    dom.servicesNoticeText.textContent = notice.text;
+  }
 
   const entry = state.services.get(account.id);
   const loading = !entry || entry.status === "loading";
@@ -560,7 +703,7 @@ function renderServices() {
   dom.servicesContent.hidden = false;
 }
 
-async function loadServices({ force = false } = {}) {
+async function loadServices({ force = false, preserveNotice = false } = {}) {
   if (state.busy) return;
   const account = selectedAccount();
   if (!account || account.status !== "logged_in") return;
@@ -569,6 +712,10 @@ async function loadServices({ force = false } = {}) {
   if (!force && existing?.status === "ready") return;
   if (existing?.status === "loading") return;
 
+  if (!preserveNotice) {
+    state.servicesAction = null;
+    state.unsubscribeBlocked = false;
+  }
   state.services.set(accountId, { status: "loading", data: null, error: null });
   setBusy("services", accountId);
   renderServices();
@@ -581,19 +728,27 @@ async function loadServices({ force = false } = {}) {
       data: result.services,
       error: null,
     });
+    state.unsubscribeBlocked = false;
   } catch (error) {
     if (state.selectedId !== accountId) return;
     if (error.code === "LOGIN_REQUIRED") {
       state.services.delete(accountId);
+      state.servicesAction = null;
+      state.unsubscribeBlocked = false;
       await syncAccountsFromServer();
       showToast(error.message || "登录已过期，请重新登录。", "error");
     } else {
+      const message =
+        preserveNotice && state.servicesAction?.tone === "success"
+          ? `退订已成功，但刷新列表失败：${error.message} 请稍后点击“重新查询”。`
+          : error.message;
+      state.servicesAction = { tone: "error", text: message };
       state.services.set(accountId, {
         status: "error",
         data: existing?.data || null,
         error: error.message,
       });
-      showToast(error.message, "error");
+      showToast(message, "error");
     }
   } finally {
     setBusy(null);
@@ -738,6 +893,10 @@ async function syncAccountsFromServer() {
       state.captcha = null;
       state.captchaAccountId = null;
       state.form = { phone: "", captcha: "" };
+      state.servicesCategory = "all";
+      state.servicesAction = null;
+      state.unsubscribeBlocked = false;
+      if (dom.unsubscribeDialog.open) closeUnsubscribeDialog();
       rememberSelection(state.selectedId);
     }
     render();
@@ -796,6 +955,8 @@ async function selectAccount(id) {
   state.form = { phone: "", captcha: "" };
   state.uiError = null;
   state.servicesCategory = "all";
+  state.servicesAction = null;
+  state.unsubscribeBlocked = false;
   dom.passwordInput.value = "";
   render();
   await ensureCaptcha();
@@ -836,6 +997,8 @@ async function startLoginFlow({ confirmMessage = "" } = {}) {
   const accountId = account.id;
   state.services.delete(accountId);
   state.servicesCategory = "all";
+  state.servicesAction = null;
+  state.unsubscribeBlocked = false;
   state.uiError = null;
   state.captcha = null;
   state.captchaAccountId = null;
@@ -893,6 +1056,8 @@ async function removeSelectedAccount() {
     state.uiError = null;
     state.services.delete(accountId);
     state.servicesCategory = "all";
+    state.servicesAction = null;
+    state.unsubscribeBlocked = false;
     if (state.selectedId === accountId) {
       state.selectedId = state.accounts[0]?.id || null;
       rememberSelection(state.selectedId);
@@ -931,6 +1096,8 @@ async function logoutSelected() {
     state.captcha = null;
     state.captchaAccountId = null;
     state.services.delete(accountId);
+    state.servicesAction = null;
+    state.unsubscribeBlocked = false;
     replaceAccount(result.account);
     showToast("已退出登录并删除保存的会话。", "success");
   } catch (error) {
@@ -1061,6 +1228,8 @@ async function handleVerify() {
   }
   if (state.selectedId === accountId && selectedAccount()?.status === "logged_in") {
     state.servicesCategory = "all";
+    state.servicesAction = null;
+    state.unsubscribeBlocked = false;
     await ensureServicesLoaded();
   }
 }
@@ -1080,6 +1249,9 @@ async function loadInitial() {
     state.accounts = accountsResult.accounts;
     state.services.clear();
     state.servicesCategory = "all";
+    state.servicesAction = null;
+    state.unsubscribeBlocked = false;
+    if (dom.unsubscribeDialog.open) closeUnsubscribeDialog();
     const stored = readStoredSelection();
     state.selectedId = state.accounts.some((account) => account.id === stored)
       ? stored
@@ -1179,6 +1351,16 @@ function bindEvents() {
   dom.verifyBtn.addEventListener("click", () => void handleVerify());
   dom.refreshServicesBtn.addEventListener("click", () => void loadServices({ force: true }));
   dom.retryServicesBtn.addEventListener("click", () => void loadServices({ force: true }));
+  dom.unsubscribeConfirmBtn.addEventListener("click", () => void confirmUnsubscribe());
+  dom.unsubscribeCancelBtn.addEventListener("click", closeUnsubscribeDialog);
+  dom.unsubscribeCloseBtn.addEventListener("click", closeUnsubscribeDialog);
+  dom.unsubscribeDialog.addEventListener("click", (event) => {
+    if (event.target === dom.unsubscribeDialog) closeUnsubscribeDialog();
+  });
+  dom.unsubscribeDialog.addEventListener("close", () => {
+    state.pendingUnsubscribe = null;
+    dom.unsubscribeDialogError.hidden = true;
+  });
 
   dom.phoneInput.addEventListener("input", () => {
     const value = dom.phoneInput.value.replace(/\D/g, "").slice(0, 11);

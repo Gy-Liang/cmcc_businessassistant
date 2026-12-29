@@ -320,3 +320,92 @@ test("已订业务查询复用登录会话，重启后从独立加密快照恢�
     await fs.rm(dataDir, { recursive: true, force: true });
   }
 });
+
+test("退订通过官方流程只执行一次，成功刷新列表，拒绝/未知/登录过期都有明确结果", async () => {
+  const harness = await createService();
+  try {
+    const account = await harness.service.createAccount("退订流程");
+    const target = {
+      name: "示例增值业务",
+      fee: "￥5元/月",
+      effectiveDate: "2025-04-01",
+      effectiveText: null,
+    };
+    await assert.rejects(
+      harness.service.unsubscribeOrderedService(account.id, target),
+      (error) => error instanceof PublicError && error.code === "LOGIN_REQUIRED",
+    );
+    assert.equal(harness.driver.unsubscribeCalls.length, 0);
+
+    await loginAccount(harness.service, account.id, {
+      phone: "13800000001",
+      captcha: "1234",
+      password: "123456",
+    });
+    const sessionId = harness.service.sessions.get(account.id).id;
+
+    await assert.rejects(
+      harness.service.unsubscribeOrderedService(account.id, { name: "  " }),
+      (error) => error instanceof PublicError && error.code === "INVALID_UNSUBSCRIBE_TARGET",
+    );
+    assert.equal(harness.driver.unsubscribeCalls.length, 0);
+
+    const result = await harness.service.unsubscribeOrderedService(account.id, target);
+    assert.equal(result.account.status, "logged_in");
+    assert.equal(result.unsubscribe.status, "success");
+    assert.equal(result.unsubscribe.name, "示例增值业务");
+    assert.match(result.unsubscribe.message, /退订成功/);
+    assert.equal(result.services.totalCount, 3);
+    const addon = result.services.categories.find((category) => category.key === "addon");
+    assert.equal(addon.count, 0);
+    assert.equal(harness.driver.unsubscribeCalls.length, 1);
+    assert.equal(harness.driver.unsubscribeCalls[0].sessionId, sessionId);
+    assert.equal(harness.service.sessions.get(account.id).id, sessionId);
+    assert.equal(JSON.stringify(result).includes("fake-token-"), false);
+
+    harness.driver.unsubscribeMode = "reject";
+    await assert.rejects(
+      harness.service.unsubscribeOrderedService(account.id, target),
+      (error) =>
+        error instanceof PublicError &&
+        error.code === "UNSUBSCRIBE_REJECTED" &&
+        /测试退订被拒绝/.test(error.message),
+    );
+    assert.equal(harness.service.list()[0].status, "logged_in");
+    assert.equal(harness.service.list()[0].hasSession, true);
+    assert.equal(harness.service.sessions.has(account.id), true);
+
+    harness.driver.unsubscribeMode = "unknown";
+    await assert.rejects(
+      harness.service.unsubscribeOrderedService(account.id, target),
+      (error) =>
+        error instanceof PublicError &&
+        error.code === "UNSUBSCRIBE_RESULT_UNKNOWN" &&
+        /不要直接重复退订/.test(error.message),
+    );
+    assert.equal(harness.service.list()[0].status, "logged_in");
+    assert.equal(harness.service.sessions.has(account.id), true);
+
+    harness.driver.unsubscribeMode = "expired";
+    await assert.rejects(
+      harness.service.unsubscribeOrderedService(account.id, target),
+      (error) => error instanceof PublicError && error.code === "LOGIN_REQUIRED",
+    );
+    const expired = harness.service.list()[0];
+    assert.equal(expired.status, "logged_out");
+    assert.equal(expired.hasSession, false);
+    assert.equal(harness.service.sessions.has(account.id), false);
+    const persisted = await harness.store.load();
+    assert.equal(persisted[0].sessionSnapshot, null);
+
+    harness.driver.unsubscribeMode = "ok";
+    const calls = harness.driver.unsubscribeCalls.length;
+    await assert.rejects(
+      harness.service.unsubscribeOrderedService(account.id, target),
+      (error) => error instanceof PublicError && error.code === "LOGIN_REQUIRED",
+    );
+    assert.equal(harness.driver.unsubscribeCalls.length, calls);
+  } finally {
+    await cleanupHarness(harness);
+  }
+});

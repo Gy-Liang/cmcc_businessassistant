@@ -432,7 +432,7 @@
           <section class="services-panel" id="servicesPanel" aria-labelledby="servicesTitle" hidden>
             <header class="services-head">
               <div class="services-head-copy">
-                <p class="eyebrow">ORDERED SERVICES · READ ONLY</p>
+                <p class="eyebrow">ORDERED SERVICES · SAFE ACTIONS</p>
                 <h2 id="servicesTitle">本机已订业务</h2>
                 <p class="services-summary" id="servicesSummary">正在读取官方页面…</p>
               </div>
@@ -441,6 +441,10 @@
                 <span id="refreshServicesLabel">重新查询</span>
               </button>
             </header>
+
+            <div class="services-notice" id="servicesNotice" role="status" hidden>
+              <span id="servicesNoticeText"></span>
+            </div>
 
             <div class="services-tabs" id="servicesTabs" role="tablist" aria-label="已订业务分类" hidden></div>
 
@@ -470,7 +474,7 @@
 
             <footer class="services-foot">
               <span>数据来自中国移动官方“业务查询”页面，查询结果仅供参考，实际收费请以账单为准。</span>
-              <span>只读查询结果仅保留在当前页面内存中，不写入磁盘。</span>
+              <span>查询结果仅保留在当前页面内存中；退订由官方页面提交，最终结果以中国移动为准。</span>
             </footer>
           </section>
         </section>
@@ -481,6 +485,35 @@
         </footer>
       </main>
     </div>
+
+    <dialog class="modal" id="unsubscribeDialog" aria-labelledby="unsubscribeDialogTitle">
+      <div class="modal-card modal-card-danger">
+        <div class="modal-top">
+          <div>
+            <p class="eyebrow">CONFIRM UNSUBSCRIPTION</p>
+            <h2 id="unsubscribeDialogTitle">确认退订这项业务？</h2>
+          </div>
+          <button type="button" class="modal-close" id="unsubscribeCloseBtn" aria-label="关闭">×</button>
+        </div>
+        <p class="modal-desc">
+          退订将由官方“业务查询”页面提交，<strong>确认后立即生效</strong>，可能影响资费、权益或合约。本程序不会自动重试最终退订请求。
+        </p>
+        <div class="unsubscribe-target">
+          <span class="unsubscribe-target-label">即将退订</span>
+          <strong id="unsubscribeTargetName">—</strong>
+          <div class="unsubscribe-meta">
+            <div><span>资费</span><b id="unsubscribeTargetFee">—</b></div>
+            <div><span>生效时间</span><b id="unsubscribeTargetEffective">—</b></div>
+          </div>
+        </div>
+        <p class="field-tip">请再次核对业务名称、资费和生效时间。点击“确认退订”后，本程序不会再弹出第二次确认。</p>
+        <div class="modal-error" id="unsubscribeDialogError" role="alert" hidden></div>
+        <div class="modal-actions">
+          <button type="button" class="btn" id="unsubscribeCancelBtn">取消</button>
+          <button type="button" class="btn btn-danger" id="unsubscribeConfirmBtn">确认退订</button>
+        </div>
+      </div>
+    </dialog>
 
     <dialog class="modal" id="addDialog" aria-labelledby="addDialogTitle">
       <form class="modal-card" id="addForm">

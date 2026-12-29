@@ -6,12 +6,86 @@ import { fileURLToPath } from "node:url";
 import { AccountService } from "../src/account-service.mjs";
 import { PublicError } from "../src/errors.mjs";
 import { AccountStore, SecretBox } from "../src/store.mjs";
+import { findUnsubscribeCandidate } from "../src/ordered-services.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SAMPLE_CAPTCHA = await fs.readFile(path.join(HERE, "fixtures", "sample-captcha.png"));
 const SAMPLE_CAPTCHA_BASE64 = SAMPLE_CAPTCHA.toString("base64");
 
 export const silentLogger = { log() {} };
+
+function createSampleOrderedServices() {
+  return {
+    title: "业务查询",
+    sourceUrl: "https://service.bj.10086.cn/nwt/portal/packageQuery",
+    phoneMasked: "138****0001",
+    fetchedAt: "2026-01-01T00:00:00.000Z",
+    totalCount: 4,
+    categories: [
+      {
+        key: "basic",
+        name: "基础功能",
+        count: 2,
+        items: [
+          {
+            index: 1,
+            name: "基础语音",
+            effectiveDate: "2025-01-01",
+            effectiveText: null,
+            expiryDate: null,
+            expiryText: null,
+            fee: null,
+            canUnsubscribe: false,
+          },
+          {
+            index: 2,
+            name: "来电显示",
+            effectiveDate: "2025-02-01",
+            effectiveText: null,
+            expiryDate: null,
+            expiryText: null,
+            fee: null,
+            canUnsubscribe: false,
+          },
+        ],
+      },
+      {
+        key: "plan",
+        name: "套餐",
+        count: 1,
+        items: [
+          {
+            index: 1,
+            name: "示例套餐",
+            effectiveDate: "2025-03-01",
+            effectiveText: null,
+            expiryDate: "2027-02-28",
+            expiryText: "2027年02月28日",
+            fee: null,
+            canUnsubscribe: false,
+          },
+        ],
+      },
+      {
+        key: "addon",
+        name: "增值业务",
+        count: 1,
+        items: [
+          {
+            index: 1,
+            name: "示例增值业务",
+            effectiveDate: "2025-04-01",
+            effectiveText: null,
+            expiryDate: null,
+            expiryText: null,
+            fee: "￥5元/月",
+            canUnsubscribe: true,
+          },
+        ],
+      },
+    ],
+  };
+}
 
 /**
  * 仅用于自动化测试的浏览器替身。它实现了 BrowserDriver 的登录接口，
@@ -30,6 +104,9 @@ export class FakeDriver {
     this.restoredSnapshots = [];
     this.serviceFetchCalls = [];
     this.serviceMode = "ok";
+    this.servicesState = createSampleOrderedServices();
+    this.unsubscribeCalls = [];
+    this.unsubscribeMode = "ok";
   }
 
   describe() {
@@ -175,75 +252,51 @@ export class FakeDriver {
         status: 502,
       });
     }
+    return structuredClone(this.servicesState);
+  }
+
+  async unsubscribeOrderedService(session, rawTarget) {
+    this.unsubscribeCalls.push({ sessionId: session.id, target: rawTarget });
+    if (this.unsubscribeMode === "expired") {
+      throw new PublicError("登录已过期，请重新登录后再办理退订。", {
+        code: "LOGIN_REQUIRED",
+        status: 401,
+      });
+    }
+    if (this.unsubscribeMode === "reject") {
+      return { ok: false, message: "官方提示：测试退订被拒绝。" };
+    }
+    if (this.unsubscribeMode === "unknown") {
+      return {
+        ok: false,
+        resultUnknown: true,
+        message: "退订请求已提交，但官方页面没有返回明确结果。请重新查询，不要直接重复退订。",
+      };
+    }
+    if (this.unsubscribeMode === "failed") {
+      throw new PublicError("执行官方退订失败，未发送退订请求。请重新查询后再试。", {
+        code: "UNSUBSCRIBE_FAILED",
+        status: 502,
+      });
+    }
+    const candidate = findUnsubscribeCandidate(this.servicesState, rawTarget);
+    if (candidate.status !== "ok") {
+      return { ok: false, message: "未找到可退订的目标业务。" };
+    }
+    const addon = this.servicesState.categories.find((category) => category.name === "增值业务");
+    addon.items = addon.items.filter((item) => item.index !== candidate.item.index);
+    addon.items.forEach((item, index) => {
+      item.index = index + 1;
+    });
+    addon.count = addon.items.length;
+    this.servicesState.totalCount = this.servicesState.categories.reduce(
+      (total, category) => total + category.items.length,
+      0,
+    );
     return {
-      title: "业务查询",
-      sourceUrl: "https://service.bj.10086.cn/nwt/portal/packageQuery",
-      phoneMasked: "138****0001",
-      fetchedAt: "2026-01-01T00:00:00.000Z",
-      totalCount: 4,
-      categories: [
-        {
-          key: "basic",
-          name: "基础功能",
-          count: 2,
-          items: [
-            {
-              index: 1,
-              name: "基础语音",
-              effectiveDate: "2025-01-01",
-              effectiveText: null,
-              expiryDate: null,
-              expiryText: null,
-              fee: null,
-              canUnsubscribe: false,
-            },
-            {
-              index: 2,
-              name: "来电显示",
-              effectiveDate: "2025-02-01",
-              effectiveText: null,
-              expiryDate: null,
-              expiryText: null,
-              fee: null,
-              canUnsubscribe: false,
-            },
-          ],
-        },
-        {
-          key: "plan",
-          name: "套餐",
-          count: 1,
-          items: [
-            {
-              index: 1,
-              name: "示例套餐",
-              effectiveDate: "2025-03-01",
-              effectiveText: null,
-              expiryDate: "2027-02-28",
-              expiryText: "2027年02月28日",
-              fee: null,
-              canUnsubscribe: false,
-            },
-          ],
-        },
-        {
-          key: "addon",
-          name: "增值业务",
-          count: 1,
-          items: [
-            {
-              index: 1,
-              name: "示例增值业务",
-              effectiveDate: "2025-04-01",
-              effectiveText: null,
-              expiryDate: null,
-              expiryText: null,
-              fee: "￥5元/月",
-              canUnsubscribe: true,
-            },
-          ],
-        },
-      ],
+      ok: true,
+      message: "退订成功！",
+      services: structuredClone(this.servicesState),
     };
   }
 
